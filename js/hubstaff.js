@@ -50,6 +50,7 @@ let wsTaskDirty = {};
 let wsLogDrafts = {};
 let isSavingWsLogs = false;
 let hasDeferredWsRender = false;
+let savingInlineFlagKeys = new Set();
 
 let timeOffData = null;
 let kitsuneMemberNames = new Set();
@@ -109,7 +110,7 @@ function showWsToast(msg) {
 }
 
 function isWsActivelyEditing() {
-  if (isSavingWsLogs) return true;
+  if (isSavingWsLogs || savingInlineFlagKeys.size > 0) return true;
   const active = document.activeElement;
   if (active && ["TEXTAREA", "INPUT", "SELECT"].includes(active.tagName)) {
     if (active.closest("#hs-tbody")) return true;
@@ -425,7 +426,7 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
           })
         : "Connected";
       const filterSuffix = liveData.filterName ? ` • ${liveData.filterName}` : "";
-      statusEl.textContent = `✓ Live Sync (${syncedTime}${filterSuffix}) • Click + Align on any VA to manage Tasks/Focuses & Sheet logs`;
+      statusEl.textContent = `✓ Live Sync (${syncedTime}${filterSuffix}) • Change Flag directly in table or click + Align for Tasks/Focuses & Notes`;
 
       if (isWsActivelyEditing()) {
         hasDeferredWsRender = true;
@@ -1068,25 +1069,35 @@ function populateStartTimeFilterDropdown(enrichedRows) {
 }
 
 /**
- * Resolves the read-only Flag value (Green/Yellow/Red/RL/EL) for a VA on the selected Session Date.
+ * Resolves full Sheet row & Flag column metadata for a VA on the selected Session Date
+ * so the Flag dropdown can save inline on the fly.
  */
-function getMemberFlagForSelectedDate(tabKey, tabObj) {
-  if (!tabObj || !selectedDate) return "";
+function getMemberFlagMetaForSelectedDate(tabKey, tabObj) {
+  if (!tabObj || !selectedDate) {
+    return { value: "", editable: false, sheetRow: 0, flagCol: 0, flagKey: "", tabName: "" };
+  }
   const resolvedRow = resolveSheetRowForSessionDate(tabObj, selectedDate);
   const row = resolvedRow ? resolvedRow.row : null;
-  if (!row) return "";
-
-  const rDraft = tabKey ? wsLogDrafts[getWsRowDraftKey(tabKey, row._sheetRow)] || {} : {};
-  if (rDraft.flagDirty) {
-    return String(rDraft.flagVal || "").trim();
+  if (!row) {
+    return {
+      value: "",
+      editable: false,
+      sheetRow: 0,
+      flagCol: 0,
+      flagKey: "",
+      tabName: tabObj.tabName || ""
+    };
   }
 
   const headers = tabObj.headers || [];
   const cleanHeaders = tabObj.cleanHeaders || [];
+  const colIndices = tabObj.colIndices || [];
   const flagIdx = headers.findIndex((h) => h.toLowerCase() === "flag");
   const flagKey = flagIdx !== -1 ? cleanHeaders[flagIdx] : "";
+  const flagCol = flagIdx !== -1 ? colIndices[flagIdx] : 0;
   const rawFlagHeader = flagIdx !== -1 ? headers[flagIdx] : "Flag";
 
+  const rDraft = tabKey ? wsLogDrafts[getWsRowDraftKey(tabKey, row._sheetRow)] || {} : {};
   const serverFlag =
     row[flagKey] !== undefined
       ? row[flagKey]
@@ -1094,36 +1105,114 @@ function getMemberFlagForSelectedDate(tabKey, tabObj) {
       ? row[rawFlagHeader]
       : row[rawFlagHeader.toLowerCase()] || row["flag"] || "";
 
-  return String(serverFlag || "").trim();
+  const effectiveVal = rDraft.flagDirty
+    ? String(rDraft.flagVal || "").trim()
+    : String(serverFlag || "").trim();
+
+  return {
+    value: effectiveVal,
+    editable: Boolean(flagCol && row._sheetRow),
+    sheetRow: row._sheetRow || 0,
+    flagCol,
+    flagKey,
+    tabName: tabObj.tabName || ""
+  };
 }
 
-function renderFlagBadgeHtml(flagVal) {
-  const clean = String(flagVal || "").trim();
-  const upper = clean.toUpperCase();
-  if (!clean) {
-    return `<span title="No flag set — click + Align to set" class="text-slate-500 font-mono">—</span>`;
-  }
-  let styleClass = "bg-slate-800 text-slate-200 border-slate-700";
-  let label = clean;
-  if (upper === "GREEN") {
-    styleClass = "bg-emerald-950/90 text-emerald-300 border-emerald-700";
-    label = "Green";
-  } else if (upper === "YELLOW") {
-    styleClass = "bg-amber-950/90 text-amber-300 border-amber-700";
-    label = "Yellow";
-  } else if (upper === "RED") {
-    styleClass = "bg-rose-950/90 text-rose-300 border-rose-700";
-    label = "Red";
-  } else if (upper === "RL") {
-    styleClass = "bg-purple-950/90 text-purple-300 border-purple-700";
-    label = "RL";
-  } else if (upper === "EL") {
-    styleClass = "bg-orange-950/90 text-orange-300 border-orange-700";
-    label = "EL";
+function getInlineFlagPillStyle(val) {
+  const upper = String(val || "").trim().toUpperCase();
+  if (upper === "GREEN") return "bg-emerald-950/90 text-emerald-300 border-emerald-700 font-bold";
+  if (upper === "YELLOW") return "bg-amber-950/90 text-amber-300 border-amber-700 font-bold";
+  if (upper === "RED") return "bg-rose-950/90 text-rose-300 border-rose-700 font-bold";
+  if (upper === "RL") return "bg-purple-950/90 text-purple-300 border-purple-700 font-bold";
+  if (upper === "EL") return "bg-orange-950/90 text-orange-300 border-orange-700 font-bold";
+  return "bg-slate-900/90 text-slate-400 border-slate-700/80";
+}
+
+function renderInlineFlagSelectHtml(r) {
+  const meta = r._flagMeta || {};
+  if (!meta.editable || !r._tabKey) {
+    return `<span title="No Sheet row found for ${escapeHtml(selectedDate)}" class="text-slate-500 font-mono">—</span>`;
   }
 
-  return `<span title="Read-only view — click + Align to change flag" class="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${styleClass}">${escapeHtml(label)}</span>`;
+  const safeTabKey = String(r._tabKey).replace(/'/g, "\\'");
+  const safeTabName = String(meta.tabName).replace(/'/g, "\\'");
+  const upperVal = String(meta.value || "").trim().toUpperCase();
+  const lockKey = `${r._tabKey}__${meta.sheetRow}`;
+  const isSaving = savingInlineFlagKeys.has(lockKey);
+
+  return `
+    <select aria-label="Flag for ${escapeHtml(r.member)}"
+            ${isSaving ? "disabled" : ""}
+            onchange="window.updateWsFlagInline('${safeTabKey}', '${safeTabName}', ${meta.sheetRow}, ${meta.flagCol}, this.value, this)"
+            class="px-2.5 py-0.5 rounded-full text-[11px] border text-center cursor-pointer focus:outline-none focus:ring-2 focus:ring-teal-500/50 transition ${getInlineFlagPillStyle(meta.value)} ${isSaving ? "opacity-50 cursor-wait" : ""}">
+      <option value="" ${upperVal === "" ? "selected" : ""}>-</option>
+      <option value="Green" ${upperVal === "GREEN" ? "selected" : ""}>Green</option>
+      <option value="Yellow" ${upperVal === "YELLOW" ? "selected" : ""}>Yellow</option>
+      <option value="Red" ${upperVal === "RED" ? "selected" : ""}>Red</option>
+      <option value="RL" ${upperVal === "RL" ? "selected" : ""}>RL</option>
+      <option value="EL" ${upperVal === "EL" ? "selected" : ""}>EL</option>
+    </select>
+  `;
 }
+
+window.updateWsFlagInline = async (tabKey, tabName, sheetRow, flagCol, newValue, selectEl) => {
+  if (!tabKey || !tabName || !sheetRow || !flagCol) return;
+
+  const lockKey = `${tabKey}__${sheetRow}`;
+  savingInlineFlagKeys.add(lockKey);
+
+  if (selectEl) {
+    selectEl.disabled = true;
+    selectEl.className = `px-2.5 py-0.5 rounded-full text-[11px] border text-center opacity-60 cursor-wait transition ${getInlineFlagPillStyle(newValue)}`;
+  }
+
+  // Optimistically update local selectedTabData row & clear any pending flag draft on that row
+  const selectedTabData = latestDashboardData.selectedTabData || {};
+  const tabObj = selectedTabData[tabKey];
+  if (tabObj && Array.isArray(tabObj.rows)) {
+    const targetRow = tabObj.rows.find((row) => row._sheetRow === sheetRow);
+    if (targetRow) {
+      if (tabObj.cleanHeaders && tabObj.colIndices) {
+        const fIdx = tabObj.colIndices.indexOf(flagCol);
+        if (fIdx !== -1) targetRow[tabObj.cleanHeaders[fIdx]] = newValue;
+      }
+      targetRow["Flag"] = newValue;
+      targetRow["flag"] = newValue;
+    }
+  }
+
+  const draftKey = getWsRowDraftKey(tabKey, sheetRow);
+  if (wsLogDrafts[draftKey]) {
+    delete wsLogDrafts[draftKey].flagDirty;
+    delete wsLogDrafts[draftKey].flagVal;
+    delete wsLogDrafts[draftKey].flagCol;
+    if (!wsLogDrafts[draftKey].notesDirty && !wsLogDrafts[draftKey].amDirty) {
+      delete wsLogDrafts[draftKey];
+    }
+    updateWsSaveBtnUI(tabKey);
+  }
+
+  try {
+    await Promise.race([
+      updateSheetCell({
+        tabName,
+        sheetRow,
+        colIndex: flagCol,
+        value: newValue
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Sheet update timeout")), 10000))
+    ]);
+
+    showWsToast(`✓ Updated ${tabName}'s Flag to "${newValue || "-"}" in Google Sheets!`);
+  } catch (err) {
+    showWsToast(`⚠️ Error updating Flag: ${err.message}`);
+  } finally {
+    savingInlineFlagKeys.delete(lockKey);
+    hasDeferredWsRender = false;
+    renderSelectedDateView();
+  }
+};
 
 function getFlagSortRank(flagVal) {
   const upper = String(flagVal || "").trim().toUpperCase();
@@ -1973,13 +2062,15 @@ function renderSelectedDateView() {
     if (isHidden) activeHiddenCount++;
 
     const overviewVa = resolveOverviewVaForMember(r.member, tabKey, tabObj);
+    const flagMeta = getMemberFlagMetaForSelectedDate(tabKey, tabObj);
 
     return {
       ...r,
       _isPresent: true,
       _statusType: "present",
       _tabKey: tabKey,
-      _flag: getMemberFlagForSelectedDate(tabKey, tabObj),
+      _flag: flagMeta.value,
+      _flagMeta: flagMeta,
       _overviewVa: overviewVa,
       _isHidden: isHidden,
       _sched: getMemberTimeOnlySchedule(r.member, tabObj)
@@ -2009,6 +2100,7 @@ function renderSelectedDateView() {
         selectedDate
       );
       const overviewVa = resolveOverviewVaForMember(displayName, tabKey, tabObj);
+      const flagMeta = getMemberFlagMetaForSelectedDate(tabKey, tabObj);
 
       missingEnriched.push({
         key: `${selectedDate}__absent__${tabKey}`,
@@ -2025,7 +2117,8 @@ function renderSelectedDateView() {
         _leavePolicy: statusEval.policy || "",
         _leaveReason: statusEval.reason || "",
         _tabKey: tabKey,
-        _flag: getMemberFlagForSelectedDate(tabKey, tabObj),
+        _flag: flagMeta.value,
+        _flagMeta: flagMeta,
         _overviewVa: overviewVa,
         _isHidden: isHidden,
         _sched: schedObj
@@ -2273,7 +2366,7 @@ function renderSelectedDateView() {
             </div>
           </td>
           <td class="px-3 py-2.5 text-center whitespace-nowrap">
-            ${renderFlagBadgeHtml(r._flag)}
+            ${renderInlineFlagSelectHtml(r)}
           </td>
           <td class="px-3 py-2.5 text-center font-mono whitespace-nowrap">
             <span class="inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-950 border border-slate-700 text-teal-200">

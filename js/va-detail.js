@@ -19,7 +19,7 @@ let siteGoals = {};
 let siteAmComms = {};
 let activeWeekKey = "week_1";
 
-// Requirement #5: Default view is minimized (SS2), with button to expand/collapse
+// Default view is minimized, with button to expand/collapse
 let isDossierExpanded = false;
 let isDossierEditing = false;
 
@@ -310,7 +310,7 @@ window.selectVaTabPill = (key) => {
   if (!key || !selectedTabData[key]) return;
   activeKey = key;
   isDossierEditing = false;
-  isDossierExpanded = false; // Reset to minimized SS2 view when switching VAs
+  isDossierExpanded = false;
   expandedDateAlignRows = {};
   hasDeferredSyncRender = false;
   const tabObj = selectedTabData[activeKey];
@@ -645,6 +645,22 @@ function findHubstaffSessionForDate(tabObj, rowDateStr) {
   );
 }
 
+function formatCliqHref(rawCliq) {
+  const val = String(rawCliq || "").trim();
+  if (!val) return "";
+  if (/^https?:\/\//i.test(val)) return val;
+  if (/^\d+$/.test(val)) return `https://cliq.zoho.com/company/851333875/chats/${val}`;
+  return "";
+}
+
+function formatGenderDisplay(rawGender) {
+  const g = String(rawGender || "").trim().toLowerCase();
+  if (g === "female") return "Female (she/her)";
+  if (g === "male") return "Male (he/him)";
+  if (g === "neutral") return "Neutral (they/them)";
+  return "—";
+}
+
 window.autoResizeNote = (el) => {
   if (!el) return;
   el.style.height = "auto";
@@ -686,8 +702,9 @@ function renderDossierCard() {
   const probEnd = getProbationEndDate(profile.startDate) || "—";
   const shiftRange = sched.startTime && sched.endTime ? `${sched.startTime} - ${sched.endTime}` : sched.startTime || "—";
   const staleInfo = getNoteStalenessInfo(tabObj);
+  const cliqHref = formatCliqHref(profile.cliqUrl);
+  const genderVal = String(profile.gender || "").trim();
 
-  // Requirement #5: Minimized SS2 view by default, with Expand/Collapse button
   if (!isDossierEditing) {
     section.innerHTML = `
       <div class="bg-slate-900 border ${staleInfo && staleInfo.severity === "danger" ? "border-rose-800/80" : "border-slate-800"} rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
@@ -705,6 +722,14 @@ function renderDossierCard() {
                   ? "bg-amber-950 text-amber-300 border-amber-800"
                   : "bg-sky-950 text-sky-300 border-sky-800"
               }">${isProb ? "PROBATIONARY" : "REGULAR"}</span>
+              ${
+                cliqHref
+                  ? `<a href="${escapeHtml(cliqHref)}" target="_blank" rel="noreferrer"
+                        class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-950/90 hover:bg-indigo-900 text-indigo-300 border border-indigo-700 transition">
+                       💬 Cliq DM ↗
+                     </a>`
+                  : ""
+              }
               ${renderStalenessBadgeHtml(staleInfo)}
             </div>
             ${
@@ -731,7 +756,7 @@ function renderDossierCard() {
         ${
           isDossierExpanded
             ? `
-            <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs">
+            <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-9 gap-2.5 text-xs">
               <div class="bg-slate-950/70 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-500 block text-[10px]">Schedule</span>
                 <p class="font-semibold text-slate-200 mt-0.5">${escapeHtml(sched.shiftType || "Full Time")}</p>
@@ -743,6 +768,10 @@ function renderDossierCard() {
               <div class="bg-slate-950/70 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-500 block text-[10px]">SOD Target</span>
                 <p class="font-semibold text-emerald-400 font-mono mt-0.5 whitespace-nowrap">${escapeHtml(profile.sodTarget || sched.startTime || "—")}</p>
+              </div>
+              <div class="bg-slate-950/70 p-2.5 rounded-xl border border-slate-800/80">
+                <span class="text-slate-500 block text-[10px]">Gender / Pronouns</span>
+                <p class="font-semibold text-indigo-300 mt-0.5">${escapeHtml(formatGenderDisplay(genderVal))}</p>
               </div>
               <div class="bg-slate-950/70 p-2.5 rounded-xl border border-slate-800/80">
                 <span class="text-slate-500 block text-[10px]">Start Date</span>
@@ -772,7 +801,10 @@ function renderDossierCard() {
                   <span class="text-xs font-bold text-slate-200 uppercase tracking-wide">💼 Client &amp; Assignment Dossier</span>
                   ${profile.role ? `<span class="bg-blue-950 text-blue-300 border border-blue-800 px-2 py-0.5 rounded text-[10px] font-semibold">${escapeHtml(profile.role)}</span>` : ""}
                 </div>
-                ${sched.briefUrl ? `<a href="${escapeHtml(sched.briefUrl)}" target="_blank" rel="noreferrer" class="text-xs text-blue-400 hover:text-blue-300 underline font-semibold">Open Brief Document (G2) ↗</a>` : ""}
+                <div class="flex items-center gap-3">
+                  ${cliqHref ? `<a href="${escapeHtml(cliqHref)}" target="_blank" rel="noreferrer" class="text-xs text-indigo-400 hover:text-indigo-300 underline font-semibold">Open Cliq 1:1 DM ↗</a>` : ""}
+                  ${sched.briefUrl ? `<a href="${escapeHtml(sched.briefUrl)}" target="_blank" rel="noreferrer" class="text-xs text-blue-400 hover:text-blue-300 underline font-semibold">Open Brief Document (G2) ↗</a>` : ""}
+                </div>
               </div>
 
               <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs pt-0.5">
@@ -802,7 +834,6 @@ function renderDossierCard() {
     return;
   }
 
-  // Requirement #6: Includes Sheet Row 2 fields (Shift Type, Start Time, End Time, Account Brief URL) directly inside VA Details edit form
   section.innerHTML = `
     <form onsubmit="window.saveDossierForm(event)" class="bg-slate-900 border border-blue-800/70 rounded-2xl p-5 shadow-xl space-y-4 text-xs">
       <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
@@ -856,6 +887,15 @@ function renderDossierCard() {
           </select>
         </div>
         <div>
+          <label class="text-indigo-300 block mb-1 font-semibold">Gender / Pronouns (For Gemini)</label>
+          <select id="dos-gender" class="w-full bg-slate-950 border border-indigo-800/80 rounded-lg px-2.5 py-1.5 text-slate-100">
+            <option value="" ${genderVal === "" ? "selected" : ""}>Auto / Unspecified</option>
+            <option value="female" ${genderVal === "female" ? "selected" : ""}>Female (she / her)</option>
+            <option value="male" ${genderVal === "male" ? "selected" : ""}>Male (he / him)</option>
+            <option value="neutral" ${genderVal === "neutral" ? "selected" : ""}>Neutral (they / them)</option>
+          </select>
+        </div>
+        <div>
           <label class="text-slate-400 block mb-1 font-semibold">SOD Target</label>
           <input id="dos-sod" type="text" value="${escapeHtml(profile.sodTarget || sched.startTime || "")}" placeholder="6:15 AM"
                  class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100 font-mono" />
@@ -905,10 +945,16 @@ function renderDossierCard() {
           <input id="dos-cemail" type="text" value="${escapeHtml(profile.clientEmail || "")}"
                  class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100" />
         </div>
-        <div class="sm:col-span-2">
+        <div>
           <label class="text-slate-400 block mb-1 font-semibold">POC &amp; Comm Channel</label>
           <input id="dos-poc" type="text" value="${escapeHtml(profile.pocComm || "")}" placeholder="Roslyn Bella via Slack"
                  class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100" />
+        </div>
+        <div class="sm:col-span-2">
+          <label class="text-indigo-300 block mb-1 font-semibold">💬 Zoho Cliq 1:1 DM URL or Chat ID (For Cliq Batch Sync)</label>
+          <input id="dos-cliq" type="text" value="${escapeHtml(profile.cliqUrl || "")}"
+                 placeholder="https://cliq.zoho.com/company/851333875/chats/2204020352157747410"
+                 class="w-full bg-slate-950 border border-indigo-800/80 rounded-lg px-2.5 py-1.5 text-slate-100 font-mono" />
         </div>
       </div>
 
@@ -932,7 +978,6 @@ window.saveDossierForm = async (e) => {
   const endTime = document.getElementById("dos-end-time").value.trim();
   const briefUrl = document.getElementById("dos-brief-url").value.trim();
 
-  // Optimistically update local Row 2 schedule & Account Brief
   const existingRow2 = Array.isArray(tabObj.scheduleRow) ? [...tabObj.scheduleRow] : [];
   while (existingRow2.length < 7) existingRow2.push("");
   existingRow2[0] = shiftType;
@@ -956,6 +1001,7 @@ window.saveDossierForm = async (e) => {
       fullName: resolveFullVaName(tabObj),
       employmentTier: document.getElementById("dos-tier").value,
       active: document.getElementById("dos-active").value === "true",
+      gender: document.getElementById("dos-gender").value,
       sodTarget: document.getElementById("dos-sod").value.trim(),
       tl: document.getElementById("dos-tl").value.trim(),
       startDate: document.getElementById("dos-start").value,
@@ -966,7 +1012,8 @@ window.saveDossierForm = async (e) => {
       clientBusiness: document.getElementById("dos-biz").value.trim(),
       workingDays: document.getElementById("dos-days").value.trim(),
       clientEmail: document.getElementById("dos-cemail").value.trim(),
-      pocComm: document.getElementById("dos-poc").value.trim()
+      pocComm: document.getElementById("dos-poc").value.trim(),
+      cliqUrl: document.getElementById("dos-cliq").value.trim()
     }),
     updateScheduleMeta({
       tabName: tabObj.tabName,
@@ -1191,7 +1238,6 @@ window.addGoalItem = () => {
 
 window.clearGoalNotes = () => {
   const draft = ensureLocalDraft();
-  // Resets back to 3 completely blank Tasks/Focuses and clears additionalNotes
   draft.focuses = [
     { id: "f_1", text: "", achieved: false, outcomeNotes: "" },
     { id: "f_2", text: "", achieved: false, outcomeNotes: "" },
