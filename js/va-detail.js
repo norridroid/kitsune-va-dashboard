@@ -2,7 +2,6 @@ import { subscribeCached, updateSheetCell, updateScheduleMeta, updateSiteData } 
 import {
   renderTopNav,
   escapeHtml,
-  parsePastedListItems,
   getProbationEndDate,
   formatConditionalActivityBadge,
   deriveScheduleFromTab
@@ -15,19 +14,13 @@ let allVas = {};
 let vaOrderList = [];
 let hubstaffLiveRows = [];
 let siteProfiles = {};
-let siteGoals = {};
 let siteAmComms = {};
-let activeWeekKey = "week_1";
 
 // Default view is minimized, with button to expand/collapse
 let isDossierExpanded = false;
 let isDossierEditing = false;
 
 let expandedAmRows = {};
-let expandedDateAlignRows = {};
-
-let sowDrafts = {};
-let sowDirty = {};
 
 let logDrafts = {};
 let isSavingLogs = false;
@@ -77,11 +70,9 @@ function isUserActivelyEditing() {
     }
   }
 
-  const hasDirtyLogs = Object.values(logDrafts).some(
+  return Object.values(logDrafts).some(
     (d) => d && (d.notesDirty || d.flagDirty || d.amDirty)
   );
-  const hasDirtySow = Object.values(sowDirty).some(Boolean);
-  return hasDirtyLogs || hasDirtySow;
 }
 
 function withFocusPreserved(renderFn) {
@@ -176,7 +167,6 @@ subscribeCached("kitsuneDashboard", "kitsune_full_detail_cache", (data) => {
 
   const siteData = data.siteData || {};
   siteProfiles = siteData.vaProfiles || {};
-  siteGoals = siteData.vaGoals || {};
   siteAmComms = siteData.amComms || {};
 
   resolveRequestedKey();
@@ -311,7 +301,6 @@ window.selectVaTabPill = (key) => {
   activeKey = key;
   isDossierEditing = false;
   isDossierExpanded = false;
-  expandedDateAlignRows = {};
   hasDeferredSyncRender = false;
   const tabObj = selectedTabData[activeKey];
   const nameQuery = tabObj ? `&name=${encodeURIComponent(tabObj.fullName || tabObj.tabName)}` : "";
@@ -1031,317 +1020,6 @@ window.saveDossierForm = async (e) => {
   renderAll();
 };
 
-function getDraftKey(tabKey, weekKey) {
-  return `${tabKey}__${weekKey}`;
-}
-
-function getGoalBucket() {
-  const dKey = getDraftKey(activeKey, activeWeekKey);
-  if (sowDrafts[dKey]) {
-    return sowDrafts[dKey];
-  }
-
-  const vaGoalNode = siteGoals[activeKey] || {};
-  const weekNode = vaGoalNode[activeWeekKey] || {};
-  const focuses =
-    Array.isArray(weekNode.focuses) && weekNode.focuses.length
-      ? weekNode.focuses.map((f) => ({ ...f }))
-      : [
-          { id: "f_1", text: "", achieved: false, outcomeNotes: "" },
-          { id: "f_2", text: "", achieved: false, outcomeNotes: "" },
-          { id: "f_3", text: "", achieved: false, outcomeNotes: "" }
-        ];
-  return {
-    focuses,
-    additionalNotes: weekNode.additionalNotes || ""
-  };
-}
-
-function ensureLocalDraft() {
-  const dKey = getDraftKey(activeKey, activeWeekKey);
-  if (!sowDrafts[dKey]) {
-    sowDrafts[dKey] = getGoalBucket();
-  }
-  return sowDrafts[dKey];
-}
-
-function buildAlignmentDrawerHtml({ targetSheetRow = null, targetDateLabel = "" } = {}) {
-  const tabObj = selectedTabData[activeKey];
-  if (!tabObj) return "";
-
-  const profile = siteProfiles[activeKey] || {};
-  const isProb = profile.employmentTier === "prob";
-  const fullName = resolveFullVaName(tabObj);
-  const bucket = getGoalBucket();
-  const itemLabel = isProb ? "Task" : "Focus";
-  const dKey = getDraftKey(activeKey, activeWeekKey);
-  const hasUnsaved = Boolean(sowDirty[dKey]);
-  const allChecked = bucket.focuses.length > 0 && bucket.focuses.every((f) => Boolean(f.achieved));
-
-  const itemsHtml = bucket.focuses
-    .map(
-      (f, idx) => `
-      <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2 min-w-0">
-        <div class="flex items-center justify-between">
-          <label class="flex items-center gap-2 cursor-pointer select-none">
-            <input type="checkbox" ${f.achieved ? "checked" : ""}
-                   onchange="window.updateGoalItem(${idx}, 'achieved', this.checked)"
-                   class="w-3.5 h-3.5 rounded border-slate-700 bg-slate-900 text-emerald-500 cursor-pointer" />
-            <span class="text-xs font-bold ${f.achieved ? "text-emerald-400 line-through" : "text-slate-200"}">
-              ${itemLabel} ${idx + 1}
-            </span>
-          </label>
-          ${f.achieved ? '<span class="text-[9px] bg-emerald-950 text-emerald-400 border border-emerald-800 px-1.5 py-0.5 rounded font-mono font-bold">HIT</span>' : ""}
-        </div>
-
-        <textarea id="sow-focus-text-${targetSheetRow || "main"}-${idx}" rows="2"
-                  onpaste="window.handleMultiPasteGoals(event, ${idx})"
-                  oninput="window.updateGoalItem(${idx}, 'text', this.value, true)"
-                  placeholder="Enter ${itemLabel.toLowerCase()} ${idx + 1} (or paste a full list to auto-split)..."
-                  class="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-xs text-slate-100 focus:outline-none focus:border-blue-500 leading-normal">${escapeHtml(f.text || "")}</textarea>
-
-        <input id="sow-focus-outcome-${targetSheetRow || "main"}-${idx}" type="text"
-               value="${escapeHtml(f.outcomeNotes || "")}"
-               oninput="window.updateGoalItem(${idx}, 'outcomeNotes', this.value, true)"
-               placeholder="Outcome details, progress, or blockers..."
-               class="w-full bg-slate-900/60 border border-slate-800/80 rounded-lg px-2.5 py-1 text-[11px] text-slate-300 focus:outline-none focus:border-emerald-500" />
-      </div>`
-    )
-    .join("");
-
-  const rowArg = targetSheetRow !== null ? targetSheetRow : "null";
-  const closeHandler = `window.toggleDateAlignRow(${targetSheetRow})`;
-
-  return `
-    <div class="bg-slate-900 border ${hasUnsaved ? "border-amber-600/70" : "border-blue-900/70"} rounded-2xl p-4 sm:p-5 shadow-2xl space-y-4 w-full max-w-full box-border">
-      <div class="flex flex-wrap items-center justify-between border-b border-slate-800 pb-3 gap-2">
-        <div class="flex flex-wrap items-center gap-2.5">
-          <span class="text-base">${isProb ? "⏳" : "🎯"}</span>
-          <span class="text-xs font-bold text-white uppercase tracking-wider">
-            TASKS/FOCUSES:
-            <strong class="text-blue-400">${escapeHtml(tabObj.tabName.toUpperCase())}</strong>
-            ${targetDateLabel ? `<span class="text-teal-300 font-mono ml-1">• ${escapeHtml(targetDateLabel)}</span>` : `(${escapeHtml(fullName.toUpperCase())})`}
-          </span>
-          <span class="sow-status-badge text-[10px] font-mono px-2 py-0.5 rounded-full border ${
-            hasUnsaved
-              ? "text-amber-300 bg-amber-950/70 border-amber-700"
-              : "text-emerald-400 bg-emerald-950/60 border-emerald-800"
-          }">
-            ${hasUnsaved ? "● Unsaved draft changes" : "✓ Saved"}
-          </span>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <button type="button" onclick="window.toggleCheckAllGoals()"
-                  class="px-3 py-1.5 text-xs font-semibold text-emerald-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg cursor-pointer">
-            ${allChecked ? "☐ Uncheck All" : "✓ Check All"}
-          </button>
-          <button type="button" onclick="window.saveSowDraft()"
-                  class="px-3.5 py-1.5 text-xs font-bold text-white ${
-                    hasUnsaved ? "bg-teal-600 hover:bg-teal-500 ring-2 ring-teal-400/50" : "bg-teal-700 hover:bg-teal-600"
-                  } rounded-lg shadow cursor-pointer">
-            💾 SAVE
-          </button>
-          <button type="button" onclick="${closeHandler}"
-                  class="px-3 py-1.5 text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-lg cursor-pointer">
-            Collapse
-          </button>
-        </div>
-      </div>
-
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2">
-          <span class="text-xs font-bold text-slate-200 uppercase tracking-wide">
-            🎯 TASKS/FOCUSES
-          </span>
-          <span class="text-[9px] px-2 py-0.5 rounded border font-mono font-bold ${
-            isProb ? "bg-amber-950 border-amber-800 text-amber-300" : "bg-sky-950 border-sky-800 text-sky-300"
-          }">${isProb ? "PROBATIONARY" : "REGULAR"}</span>
-        </div>
-      </div>
-
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">${itemsHtml}</div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <button type="button" onclick="window.addGoalItem()"
-                class="text-xs font-semibold text-blue-400 hover:text-blue-300 bg-blue-950/40 hover:bg-blue-950/70 border border-blue-900/60 px-3 py-1.5 rounded-lg cursor-pointer">
-          + Add ${itemLabel}
-        </button>
-        <button type="button" onclick="window.clearGoalNotes()"
-                class="text-xs font-semibold text-amber-300 hover:text-amber-200 bg-amber-950/40 hover:bg-amber-950/70 border border-amber-800/70 px-3 py-1.5 rounded-lg cursor-pointer">
-          🧹 Clear Notes
-        </button>
-      </div>
-
-      <div class="pt-2 border-t border-slate-800/80 space-y-1.5">
-        <label class="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">📝 ADDITIONAL NOTES:</label>
-        <textarea id="sow-additional-notes-${targetSheetRow || "main"}" rows="2"
-                  oninput="window.updateGoalAdditionalNotes(this.value, true)"
-                  placeholder="Enter additional context, client targets, or review notes..."
-                  class="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-slate-200 focus:outline-none focus:border-blue-500 font-mono leading-relaxed">${escapeHtml(bucket.additionalNotes)}</textarea>
-      </div>
-
-      <div class="flex flex-wrap items-center justify-start gap-2 pt-2 border-t border-slate-800">
-        <button type="button" onclick="window.appendGoalsToSheet(${rowArg})"
-                class="bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs px-4 py-2 rounded-xl shadow flex items-center gap-1.5 cursor-pointer">
-          <span>Append</span>
-        </button>
-      </div>
-    </div>
-  `;
-}
-
-function markSowDirtyIndicator() {
-  const dKey = getDraftKey(activeKey, activeWeekKey);
-  sowDirty[dKey] = true;
-  document.querySelectorAll(".sow-status-badge").forEach((badge) => {
-    badge.className = "sow-status-badge text-[10px] font-mono px-2 py-0.5 rounded-full border text-amber-300 bg-amber-950/70 border-amber-700";
-    badge.textContent = "● Unsaved draft changes";
-  });
-}
-
-window.toggleDateAlignRow = (sheetRow) => {
-  const key = `${activeKey}__${sheetRow}`;
-  expandedDateAlignRows[key] = !expandedDateAlignRows[key];
-  withFocusPreserved(() => renderActiveTab());
-};
-
-window.setSowWeek = (wk) => {
-  activeWeekKey = wk;
-  withFocusPreserved(() => renderActiveTab());
-};
-
-window.toggleCheckAllGoals = () => {
-  const draft = ensureLocalDraft();
-  const allChecked = draft.focuses.length > 0 && draft.focuses.every((f) => Boolean(f.achieved));
-  const nextState = !allChecked;
-  draft.focuses = draft.focuses.map((f) => ({ ...f, achieved: nextState }));
-  markSowDirtyIndicator();
-  withFocusPreserved(() => renderActiveTab());
-};
-
-window.updateGoalItem = (idx, field, val, skipRerender = false) => {
-  const draft = ensureLocalDraft();
-  draft.focuses[idx] = { ...draft.focuses[idx], [field]: val };
-  markSowDirtyIndicator();
-  if (!skipRerender) {
-    withFocusPreserved(() => renderActiveTab());
-  }
-};
-
-window.addGoalItem = () => {
-  const draft = ensureLocalDraft();
-  draft.focuses.push({ id: `f_${Date.now()}`, text: "", achieved: false, outcomeNotes: "" });
-  markSowDirtyIndicator();
-  withFocusPreserved(() => renderActiveTab());
-};
-
-window.clearGoalNotes = () => {
-  const draft = ensureLocalDraft();
-  draft.focuses = [
-    { id: "f_1", text: "", achieved: false, outcomeNotes: "" },
-    { id: "f_2", text: "", achieved: false, outcomeNotes: "" },
-    { id: "f_3", text: "", achieved: false, outcomeNotes: "" }
-  ];
-  draft.additionalNotes = "";
-  markSowDirtyIndicator();
-  withFocusPreserved(() => renderActiveTab());
-  showToast("✓ Cleared all Tasks/Focuses and reset to 3 empty items — click SAVE to push.");
-};
-
-window.updateGoalAdditionalNotes = (val, skipRerender = false) => {
-  const draft = ensureLocalDraft();
-  draft.additionalNotes = val;
-  markSowDirtyIndicator();
-  if (!skipRerender) {
-    withFocusPreserved(() => renderActiveTab());
-  }
-};
-
-window.saveSowDraft = async () => {
-  const dKey = getDraftKey(activeKey, activeWeekKey);
-  const draft = getGoalBucket();
-  await updateSiteData(`vaGoals/${activeKey}/${activeWeekKey}`, {
-    focuses: draft.focuses,
-    additionalNotes: draft.additionalNotes
-  });
-  delete sowDrafts[dKey];
-  delete sowDirty[dKey];
-  showToast(`✓ Saved Tasks/Focuses (synced with Work Sessions)!`);
-  withFocusPreserved(() => renderActiveTab());
-};
-
-window.handleMultiPasteGoals = (e, startIdx) => {
-  const items = parsePastedListItems(e.clipboardData);
-  if (items.length <= 1) return;
-  e.preventDefault();
-
-  const draft = ensureLocalDraft();
-  items.forEach((text, offset) => {
-    const target = startIdx + offset;
-    if (target < draft.focuses.length) {
-      draft.focuses[target] = { ...draft.focuses[target], text };
-    } else {
-      draft.focuses.push({ id: `f_${Date.now()}_${offset}`, text, achieved: false, outcomeNotes: "" });
-    }
-  });
-
-  markSowDirtyIndicator();
-  withFocusPreserved(() => renderActiveTab());
-  showToast(`✓ Auto-split ${items.length} items — click SAVE when ready!`);
-};
-
-window.appendGoalsToSheet = (specificSheetRow = null) => {
-  const tabObj = selectedTabData[activeKey];
-  if (!tabObj || !tabObj.rows || !tabObj.rows.length) return;
-
-  const bucket = getGoalBucket();
-  const notesIdx = (tabObj.headers || []).findIndex((h) => h.toLowerCase() === "notes");
-  if (notesIdx === -1) {
-    showToast("Could not find Notes column in this VA's tab.");
-    return;
-  }
-
-  const notesKey = tabObj.cleanHeaders[notesIdx];
-  const notesCol = tabObj.colIndices[notesIdx];
-
-  const targetRow = specificSheetRow
-    ? tabObj.rows.find((r) => r._sheetRow === specificSheetRow) || tabObj.rows[tabObj.rows.length - 1]
-    : [...tabObj.rows].reverse().find((r) => String(r.Clock_in || r.Clock_In || "").trim()) ||
-      tabObj.rows[tabObj.rows.length - 1];
-
-  let block = `\n📋 [Tasks/Focuses]\n`;
-  bucket.focuses.forEach((f) => {
-    if (f.text && f.text.trim()) {
-      block += `• ${f.text.trim()}${f.achieved ? " -> ✓ Achieved" : ""}${
-        f.outcomeNotes && f.outcomeNotes.trim() ? ` (${f.outcomeNotes.trim()})` : ""
-      }\n`;
-    }
-  });
-
-  if (bucket.additionalNotes.trim()) {
-    block += `\n📝 Additional Notes:\n${bucket.additionalNotes.trim()}\n`;
-  }
-
-  const rowDraftKey = getLogRowDraftKey(activeKey, targetRow._sheetRow);
-  const existingDraft = logDrafts[rowDraftKey];
-  const existing =
-    existingDraft && existingDraft.notesDirty
-      ? existingDraft.notesVal.trim()
-      : String(targetRow[notesKey] || "").trim();
-  const combined = existing ? `${existing}\n${block.trim()}` : block.trim();
-
-  stageRowDraft(activeKey, targetRow._sheetRow, {
-    tabName: tabObj.tabName,
-    notesCol,
-    notesVal: combined,
-    notesDirty: true
-  });
-
-  withFocusPreserved(() => renderActiveTab());
-  showToast(`✓ Appended to Row ${targetRow._sheetRow} draft — click "Save Log Changes" to push to Sheet.`);
-};
-
 function getLogRowDraftKey(tabKey, sheetRow) {
   return `${tabKey}__row_${sheetRow}`;
 }
@@ -1786,8 +1464,6 @@ function renderActiveTab() {
           const rowDraft = logDrafts[getLogRowDraftKey(activeKey, row._sheetRow)] || {};
           const rowIsDirty = Boolean(rowDraft.notesDirty || rowDraft.flagDirty || rowDraft.amDirty);
           const dateValForRow = String(row[dateKey] || "").trim();
-          const dateAlignKey = `${activeKey}__${row._sheetRow}`;
-          const isDateAlignOpen = Boolean(expandedDateAlignRows[dateAlignKey]);
 
           const dayWorkSession = findHubstaffSessionForDate(tabObj, dateValForRow);
           const dayActivityStr = dayWorkSession
@@ -1906,15 +1582,6 @@ function renderActiveTab() {
                         <span>🚩</span>
                         <span>${isAmOpen ? "Hide Comms" : effectiveAmText.trim() ? "AM Comms (Logged)" : "+ AM Comms"}</span>
                       </button>
-
-                      <button type="button" onclick="window.toggleDateAlignRow(${row._sheetRow})"
-                              class="py-0.5 px-2.5 rounded-md text-[10px] font-bold border transition cursor-pointer ${
-                                isDateAlignOpen
-                                  ? "bg-blue-800 text-white border-blue-500"
-                                  : "bg-slate-950 text-blue-300 border-slate-800 hover:border-blue-600"
-                              }">
-                        ${isDateAlignOpen ? "▲ Hide Tasks/Focuses" : "🎯 Tasks/Focuses"}
-                      </button>
                     </div>
 
                     ${
@@ -1938,21 +1605,7 @@ function renderActiveTab() {
             })
             .join("");
 
-          const perDateAlignRowHtml = isDateAlignOpen
-            ? `<tr class="bg-slate-950/95 border-t border-blue-800/60">
-                <td colspan="${visibleColumnIndices.length || 1}" class="p-3 sm:p-4">
-                  ${buildAlignmentDrawerHtml({
-                    targetSheetRow: row._sheetRow,
-                    targetDateLabel: dateValForRow || `Row ${row._sheetRow}`
-                  })}
-                </td>
-              </tr>`
-            : "";
-
-          return `
-            <tr class="border-t border-slate-800 ${rowIsDirty ? "bg-amber-950/15" : "hover:bg-slate-800/40"}">${cells}</tr>
-            ${perDateAlignRowHtml}
-          `;
+          return `<tr class="border-t border-slate-800 ${rowIsDirty ? "bg-amber-950/15" : "hover:bg-slate-800/40"}">${cells}</tr>`;
         })
         .join("")
     : `<tr><td colspan="${visibleColumnIndices.length || 1}" class="p-6 text-center text-slate-400 text-xs">No log rows match the selected date range.</td></tr>`;

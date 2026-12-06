@@ -3,8 +3,7 @@ import {
   renderTopNav,
   escapeHtml,
   formatConditionalActivityBadge,
-  getHiddenVaSet,
-  parsePastedListItems
+  getHiddenVaSet
 } from "./schedule.js";
 
 renderTopNav("hubstaff");
@@ -40,13 +39,10 @@ function saveWsHiddenSet(setObj) {
   } catch (_) {}
 }
 
-// Quick Align & Logs + Tasks/Focuses state
+// Quick Align & Logs state
 let latestDashboardData = {};
 let expandedAlignMemberKey = null;
-let isWsTasksOpen = false;
 let expandedWsAmRows = {};
-let wsTaskDrafts = {};
-let wsTaskDirty = {};
 let wsLogDrafts = {};
 let isSavingWsLogs = false;
 let hasDeferredWsRender = false;
@@ -109,17 +105,21 @@ function showWsToast(msg) {
   toast._hideTimer = setTimeout(() => toast.classList.add("hidden"), 3500);
 }
 
+window.autoResizeWsNote = (el) => {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = el.scrollHeight + "px";
+};
+
 function isWsActivelyEditing() {
   if (isSavingWsLogs || savingInlineFlagKeys.size > 0) return true;
   const active = document.activeElement;
   if (active && ["TEXTAREA", "INPUT", "SELECT"].includes(active.tagName)) {
     if (active.closest("#hs-tbody")) return true;
   }
-  const hasDirtyLogs = Object.values(wsLogDrafts).some(
+  return Object.values(wsLogDrafts).some(
     (d) => d && (d.notesDirty || d.flagDirty || d.amDirty)
   );
-  const hasDirtyTasks = Object.values(wsTaskDirty).some(Boolean);
-  return hasDirtyLogs || hasDirtyTasks;
 }
 
 function withWsFocusPreserved(renderFn) {
@@ -426,7 +426,7 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
           })
         : "Connected";
       const filterSuffix = liveData.filterName ? ` • ${liveData.filterName}` : "";
-      statusEl.textContent = `✓ Live Sync (${syncedTime}${filterSuffix}) • Change Flag directly in table or click + Align for Tasks/Focuses & Notes`;
+      statusEl.textContent = `✓ Live Sync (${syncedTime}${filterSuffix}) • Change Flag directly in table or click + Align for Shift Notes`;
 
       if (isWsActivelyEditing()) {
         hasDeferredWsRender = true;
@@ -703,7 +703,6 @@ window.toggleSessionDetails = (rowKey) => {
 
 window.toggleWsAlignAccordion = (rowKey) => {
   expandedAlignMemberKey = expandedAlignMemberKey === rowKey ? null : rowKey;
-  isWsTasksOpen = false;
   withWsFocusPreserved(() => renderSelectedDateView());
 };
 
@@ -1248,7 +1247,7 @@ function getHsSortVal(r, col) {
 }
 
 // ============================================================================
-// QUICK ALIGN & LOGS + TASKS/FOCUSES HELPERS (SYNCED WITH VA-DETAIL)
+// QUICK ALIGN & SHIFT LOGS HELPERS (SYNCED WITH VA-DETAIL)
 // ============================================================================
 function toLocalIsoDate(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -1402,39 +1401,6 @@ function resolveSheetRowForSessionDate(tabObj, sessionDateStr) {
   return { row: rows[rows.length - 1], label: "Latest Shift", isExactDateMatch: true };
 }
 
-function getWsDraftKey(tabKey) {
-  return `${tabKey}__week_1`;
-}
-
-function getWsTaskBucket(tabKey) {
-  const dKey = getWsDraftKey(tabKey);
-  if (wsTaskDrafts[dKey]) return wsTaskDrafts[dKey];
-
-  const siteGoals = (latestDashboardData.siteData && latestDashboardData.siteData.vaGoals) || {};
-  const vaNode = siteGoals[tabKey] || {};
-  const weekNode = vaNode["week_1"] || {};
-  const focuses =
-    Array.isArray(weekNode.focuses) && weekNode.focuses.length
-      ? weekNode.focuses.map((f) => ({ ...f }))
-      : [
-          { id: "f_1", text: "", achieved: false, outcomeNotes: "" },
-          { id: "f_2", text: "", achieved: false, outcomeNotes: "" },
-          { id: "f_3", text: "", achieved: false, outcomeNotes: "" }
-        ];
-  return {
-    focuses,
-    additionalNotes: weekNode.additionalNotes || ""
-  };
-}
-
-function ensureWsTaskDraft(tabKey) {
-  const dKey = getWsDraftKey(tabKey);
-  if (!wsTaskDrafts[dKey]) {
-    wsTaskDrafts[dKey] = getWsTaskBucket(tabKey);
-  }
-  return wsTaskDrafts[dKey];
-}
-
 function getWsRowDraftKey(tabKey, sheetRow) {
   return `${tabKey}__row_${sheetRow}`;
 }
@@ -1495,16 +1461,8 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
 
   const { tabKey, tabObj } = resolvedTab;
   const safeTabKey = String(tabKey).replace(/'/g, "\\'");
-  const siteProfiles = (latestDashboardData.siteData && latestDashboardData.siteData.vaProfiles) || {};
   const siteAmComms = (latestDashboardData.siteData && latestDashboardData.siteData.amComms) || {};
-  const profile = siteProfiles[tabKey] || {};
-  const isProb = profile.employmentTier === "prob";
-  const itemLabel = isProb ? "Task" : "Focus";
-  const bucket = getWsTaskBucket(tabKey);
-  const dKey = getWsDraftKey(tabKey);
-  const hasTasksUnsaved = Boolean(wsTaskDirty[dKey]);
   const dirtyCount = getWsActiveTabDirtyEntries(tabKey).length;
-  const allChecked = bucket.focuses.length > 0 && bucket.focuses.every((f) => Boolean(f.achieved));
 
   const headers = tabObj.headers || [];
   const cleanHeaders = tabObj.cleanHeaders || [];
@@ -1610,13 +1568,13 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
         ${
           notesCol
             ? `<div class="space-y-2">
-                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Notes & Tags (Syncs to Sheet)</label>
-                <textarea id="ws-note-box-${row._sheetRow}" rows="2"
-                          oninput="window.stageWsNoteEdit('${safeTabKey}', '${tabObj.tabName}', ${row._sheetRow}, ${notesCol}, this.value)"
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Notes &amp; Tags (Syncs to Sheet)</label>
+                <textarea id="ws-note-box-${row._sheetRow}" rows="1"
+                          oninput="window.autoResizeWsNote(this); window.stageWsNoteEdit('${safeTabKey}', '${tabObj.tabName}', ${row._sheetRow}, ${notesCol}, this.value)"
                           placeholder="Add TL note..."
-                          class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border ${
+                          class="ws-note-textarea w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border ${
                             rDraft.notesDirty ? "border-amber-500/80" : "border-slate-700"
-                          } text-xs text-slate-100 focus:border-teal-500 focus:outline-none">${escapeHtml(effectiveNote)}</textarea>
+                          } text-xs leading-relaxed text-slate-100 resize-y overflow-hidden focus:border-teal-500 focus:outline-none">${escapeHtml(effectiveNote)}</textarea>
 
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <button type="button" onclick="window.toggleWsAmRow('${amKey}')"
@@ -1649,43 +1607,16 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
     `;
   }
 
-  const focusInputsHtml = bucket.focuses
-    .map(
-      (f, idx) => `
-      <div class="bg-slate-900 border border-slate-800 rounded-lg p-2.5 space-y-1.5 min-w-0">
-        <label class="flex items-center gap-2 text-xs font-semibold text-slate-200 cursor-pointer">
-          <input type="checkbox" ${f.achieved ? "checked" : ""}
-                 onchange="window.updateWsTaskItem('${safeTabKey}', ${idx}, 'achieved', this.checked)"
-                 class="w-3.5 h-3.5 rounded bg-slate-950 border-slate-700 text-emerald-500 cursor-pointer" />
-          <span class="${f.achieved ? "line-through text-emerald-400" : ""}">${itemLabel} ${idx + 1}</span>
-        </label>
-        <textarea id="ws-task-text-${tabKey}-${idx}" rows="2"
-                  onpaste="window.handleWsMultiPaste(event, '${safeTabKey}', ${idx})"
-                  oninput="window.updateWsTaskItem('${safeTabKey}', ${idx}, 'text', this.value, true)"
-                  placeholder="Enter ${itemLabel.toLowerCase()} ${idx + 1} (or paste list to auto-split)..."
-                  class="w-full bg-slate-950 border border-slate-800 rounded p-1.5 text-xs text-slate-100">${escapeHtml(f.text || "")}</textarea>
-        <input id="ws-task-outcome-${tabKey}-${idx}" type="text" value="${escapeHtml(f.outcomeNotes || "")}"
-               oninput="window.updateWsTaskItem('${safeTabKey}', ${idx}, 'outcomeNotes', this.value, true)"
-               placeholder="Outcome / progress note..."
-               class="w-full bg-slate-950/70 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-300" />
-      </div>`
-    )
-    .join("");
-
   return `
     <div class="bg-slate-900 border border-teal-800/70 rounded-xl p-3 sm:p-4 space-y-3.5 w-full box-border">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-bold text-white uppercase tracking-wider">Quick Align & Logs: <strong class="text-teal-300">${escapeHtml(memberName)}</strong></span>
+          <span class="text-xs font-bold text-white uppercase tracking-wider">Quick Align &amp; Logs: <strong class="text-teal-300">${escapeHtml(memberName)}</strong></span>
           <a href="va-detail.html#tab=${encodeURIComponent(tabKey)}&name=${encodeURIComponent(memberName)}"
              class="text-xs text-blue-400 hover:text-blue-300 underline">Open Full Dossier ↗</a>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <button type="button" onclick="window.toggleWsTasksDrawer()"
-                  class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-blue-300 cursor-pointer">
-            ${isWsTasksOpen ? "▲ Hide Tasks/Focuses" : "🎯 Tasks/Focuses"}
-          </button>
           <button id="ws-save-logs-btn-${escapeHtml(tabKey)}" type="button"
                   onclick="window.saveAllWsLogDrafts('${safeTabKey}')"
                   class="${
@@ -1698,61 +1629,6 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
         </div>
       </div>
 
-      ${
-        isWsTasksOpen
-          ? `<div class="bg-slate-950 border ${hasTasksUnsaved ? "border-amber-600/70" : "border-slate-800"} rounded-xl p-3 space-y-3">
-              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                <div class="flex items-center gap-2">
-                  <span class="text-xs font-bold text-blue-300 uppercase">🎯 Tasks/Focuses</span>
-                  <span class="text-[9px] px-2 py-0.5 rounded border font-mono font-bold ${
-                    isProb ? "bg-amber-950 border-amber-800 text-amber-300" : "bg-sky-950 border-sky-800 text-sky-300"
-                  }">${isProb ? "PROBATIONARY" : "REGULAR"}</span>
-                </div>
-                <div class="flex items-center gap-2">
-                  <button type="button" onclick="window.toggleCheckAllWsTasks('${safeTabKey}')"
-                          class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-semibold text-xs cursor-pointer">
-                    ${allChecked ? "☐ Uncheck All" : "✓ Check All"}
-                  </button>
-                  <button type="button" onclick="window.saveWsTasksDraft('${safeTabKey}')"
-                          class="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-bold text-xs cursor-pointer shadow">
-                    💾 SAVE
-                  </button>
-                </div>
-              </div>
-
-              <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                ${focusInputsHtml}
-              </div>
-
-              <div class="flex flex-wrap items-center gap-2">
-                <button type="button" onclick="window.addWsTaskItem('${safeTabKey}')"
-                        class="text-xs font-semibold text-blue-400 hover:text-blue-300 bg-blue-950/40 hover:bg-blue-950/70 border border-blue-900/60 px-3 py-1.5 rounded-lg cursor-pointer">
-                  + Add ${itemLabel}
-                </button>
-                <button type="button" onclick="window.clearWsTaskNotes('${safeTabKey}')"
-                        class="text-xs font-semibold text-amber-300 hover:text-amber-200 bg-amber-950/40 hover:bg-amber-950/70 border border-amber-800/70 px-3 py-1.5 rounded-lg cursor-pointer">
-                  🧹 Clear Notes
-                </button>
-              </div>
-
-              <div class="pt-2 border-t border-slate-800/80 space-y-1.5">
-                <label class="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">📝 ADDITIONAL NOTES:</label>
-                <textarea id="ws-task-addnotes-${tabKey}" rows="2"
-                          oninput="window.updateWsTaskAdditionalNotes('${safeTabKey}', this.value)"
-                          placeholder="Enter additional context, client targets, or review notes..."
-                          class="w-full bg-slate-900 border border-slate-800 rounded-xl p-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500 font-mono leading-relaxed">${escapeHtml(bucket.additionalNotes || "")}</textarea>
-              </div>
-
-              <div class="flex flex-wrap items-center justify-start gap-2 pt-2 border-t border-slate-800">
-                <button type="button" onclick="window.appendWsTasksToDraft('${safeTabKey}')"
-                        class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs cursor-pointer">
-                  Append to Note Draft
-                </button>
-              </div>
-            </div>`
-          : ""
-      }
-
       <div class="space-y-1.5">
         <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
           📅 Shift Log Entry (${escapeHtml(resolvedRow ? resolvedRow.label : "Current")})
@@ -1762,126 +1638,6 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
     </div>
   `;
 }
-
-window.toggleWsTasksDrawer = () => {
-  isWsTasksOpen = !isWsTasksOpen;
-  withWsFocusPreserved(() => renderSelectedDateView());
-};
-
-window.toggleCheckAllWsTasks = (tabKey) => {
-  const draft = ensureWsTaskDraft(tabKey);
-  const allChecked = draft.focuses.length > 0 && draft.focuses.every((f) => Boolean(f.achieved));
-  const nextState = !allChecked;
-  draft.focuses = draft.focuses.map((f) => ({ ...f, achieved: nextState }));
-  wsTaskDirty[getWsDraftKey(tabKey)] = true;
-  withWsFocusPreserved(() => renderSelectedDateView());
-};
-
-window.updateWsTaskItem = (tabKey, idx, field, val, skipRerender = false) => {
-  const draft = ensureWsTaskDraft(tabKey);
-  draft.focuses[idx] = { ...draft.focuses[idx], [field]: val };
-  wsTaskDirty[getWsDraftKey(tabKey)] = true;
-  if (!skipRerender) withWsFocusPreserved(() => renderSelectedDateView());
-};
-
-window.updateWsTaskAdditionalNotes = (tabKey, val) => {
-  const draft = ensureWsTaskDraft(tabKey);
-  draft.additionalNotes = val;
-  wsTaskDirty[getWsDraftKey(tabKey)] = true;
-};
-
-window.addWsTaskItem = (tabKey) => {
-  const draft = ensureWsTaskDraft(tabKey);
-  draft.focuses.push({ id: `f_${Date.now()}`, text: "", achieved: false, outcomeNotes: "" });
-  wsTaskDirty[getWsDraftKey(tabKey)] = true;
-  withWsFocusPreserved(() => renderSelectedDateView());
-};
-
-window.clearWsTaskNotes = (tabKey) => {
-  const draft = ensureWsTaskDraft(tabKey);
-  draft.focuses = [
-    { id: "f_1", text: "", achieved: false, outcomeNotes: "" },
-    { id: "f_2", text: "", achieved: false, outcomeNotes: "" },
-    { id: "f_3", text: "", achieved: false, outcomeNotes: "" }
-  ];
-  draft.additionalNotes = "";
-  wsTaskDirty[getWsDraftKey(tabKey)] = true;
-  withWsFocusPreserved(() => renderSelectedDateView());
-  showWsToast("✓ Cleared all Tasks/Focuses and reset to 3 empty items — click SAVE to push.");
-};
-
-window.handleWsMultiPaste = (e, tabKey, startIdx) => {
-  const items = parsePastedListItems(e.clipboardData);
-  if (items.length <= 1) return;
-  e.preventDefault();
-  const draft = ensureWsTaskDraft(tabKey);
-  items.forEach((text, offset) => {
-    const target = startIdx + offset;
-    if (target < draft.focuses.length) draft.focuses[target] = { ...draft.focuses[target], text };
-    else draft.focuses.push({ id: `f_${Date.now()}_${offset}`, text, achieved: false, outcomeNotes: "" });
-  });
-  wsTaskDirty[getWsDraftKey(tabKey)] = true;
-  withWsFocusPreserved(() => renderSelectedDateView());
-};
-
-window.saveWsTasksDraft = async (tabKey) => {
-  const dKey = getWsDraftKey(tabKey);
-  const draft = getWsTaskBucket(tabKey);
-  await updateSiteData(`vaGoals/${tabKey}/week_1`, {
-    focuses: draft.focuses,
-    additionalNotes: draft.additionalNotes
-  });
-  delete wsTaskDrafts[dKey];
-  delete wsTaskDirty[dKey];
-  showWsToast(`✓ Saved Tasks/Focuses (synced with VA Dossier)!`);
-  withWsFocusPreserved(() => renderSelectedDateView());
-};
-
-window.appendWsTasksToDraft = (tabKey) => {
-  const selectedTabData = latestDashboardData.selectedTabData || {};
-  const tabObj = selectedTabData[tabKey];
-  if (!tabObj || !tabObj.rows || !tabObj.rows.length) return;
-
-  const bucket = getWsTaskBucket(tabKey);
-  const notesIdx = (tabObj.headers || []).findIndex((h) => h.toLowerCase() === "notes");
-  if (notesIdx === -1) return;
-
-  const notesKey = tabObj.cleanHeaders[notesIdx];
-  const notesCol = tabObj.colIndices[notesIdx];
-  const resolvedRow = resolveSheetRowForSessionDate(tabObj, selectedDate);
-  const targetRow = resolvedRow && resolvedRow.row ? resolvedRow.row : tabObj.rows[tabObj.rows.length - 1];
-
-  let block = `\n📋 [Tasks/Focuses]\n`;
-  bucket.focuses.forEach((f) => {
-    if (f.text && f.text.trim()) {
-      block += `• ${f.text.trim()}${f.achieved ? " -> ✓ Achieved" : ""}${
-        f.outcomeNotes && f.outcomeNotes.trim() ? ` (${f.outcomeNotes.trim()})` : ""
-      }\n`;
-    }
-  });
-
-  if (bucket.additionalNotes && bucket.additionalNotes.trim()) {
-    block += `\n📝 Additional Notes:\n${bucket.additionalNotes.trim()}\n`;
-  }
-
-  const rKey = getWsRowDraftKey(tabKey, targetRow._sheetRow);
-  const existingDraft = wsLogDrafts[rKey];
-  const existing =
-    existingDraft && existingDraft.notesDirty
-      ? existingDraft.notesVal.trim()
-      : String(targetRow[notesKey] || "").trim();
-  const combined = existing ? `${existing}\n${block.trim()}` : block.trim();
-
-  stageWsRowDraft(tabKey, targetRow._sheetRow, {
-    tabName: tabObj.tabName,
-    notesCol,
-    notesVal: combined,
-    notesDirty: true
-  });
-
-  withWsFocusPreserved(() => renderSelectedDateView());
-  showWsToast(`✓ Appended to Row ${targetRow._sheetRow} draft — click "Save Log Changes" to push to Sheet.`);
-};
 
 window.stageWsNoteEdit = (tabKey, tabName, sheetRow, colIndex, val) => {
   stageWsRowDraft(tabKey, sheetRow, {
@@ -2395,4 +2151,10 @@ function renderSelectedDateView() {
       `;
     })
     .join("");
+
+  const resizeAllWsNotes = () => {
+    tbody.querySelectorAll(".ws-note-textarea").forEach((ta) => window.autoResizeWsNote(ta));
+  };
+  resizeAllWsNotes();
+  requestAnimationFrame(resizeAllWsNotes);
 }
