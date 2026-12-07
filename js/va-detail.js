@@ -15,6 +15,7 @@ let vaOrderList = [];
 let hubstaffLiveRows = [];
 let siteProfiles = {};
 let siteAmComms = {};
+let siteRowOverrides = {};
 
 // Default view is minimized, with button to expand/collapse
 let isDossierExpanded = false;
@@ -56,6 +57,11 @@ function persistGlobalDateRange() {
   try {
     localStorage.setItem(GLOBAL_DATE_RANGE_KEY, JSON.stringify({ from: logDateFrom, to: logDateTo }));
   } catch (_) {}
+}
+
+function getRowOverride(tabKey, sheetRow) {
+  const tabOv = siteRowOverrides[tabKey] || {};
+  return tabOv[`row_${sheetRow}`] || null;
 }
 
 function isUserActivelyEditing() {
@@ -168,6 +174,7 @@ subscribeCached("kitsuneDashboard", "kitsune_full_detail_cache", (data) => {
   const siteData = data.siteData || {};
   siteProfiles = siteData.vaProfiles || {};
   siteAmComms = siteData.amComms || {};
+  siteRowOverrides = siteData.rowOverrides || {};
 
   resolveRequestedKey();
 
@@ -356,7 +363,7 @@ window.handlePillDrop = (e, targetKey) => {
   populateVaPills();
 };
 
-function getNoteStalenessInfo(tabObj) {
+function getNoteStalenessInfo(tabObj, tabKey = "") {
   if (!tabObj || !Array.isArray(tabObj.rows) || !tabObj.rows.length) return null;
 
   const headers = tabObj.headers || [];
@@ -378,7 +385,15 @@ function getNoteStalenessInfo(tabObj) {
     const iso = parseRowDateToIso(rawDate);
     if (!iso || iso > todayIso) return;
 
-    const noteVal = String(r[notesKey] !== undefined ? r[notesKey] : r.Notes || r.notes || "").trim();
+    const override = tabKey && r._sheetRow ? getRowOverride(tabKey, r._sheetRow) : null;
+    const rawNote =
+      override && override.notes !== undefined
+        ? override.notes
+        : r[notesKey] !== undefined
+        ? r[notesKey]
+        : r.Notes || r.notes || "";
+    const noteVal = String(rawNote).trim();
+
     if (noteVal.length > 0) {
       if (!latestNoteIso || iso > latestNoteIso) {
         latestNoteIso = iso;
@@ -463,7 +478,7 @@ function populateVaPills() {
       const isSelected = k === activeKey;
       const summaryVa = resolveSummaryVaRecordForTab(k, t);
       const isOnline = Boolean(summaryVa && String(summaryVa.statusNow || "").toLowerCase().includes("logged in"));
-      const staleInfo = getNoteStalenessInfo(t);
+      const staleInfo = getNoteStalenessInfo(t, k);
       const safeKey = String(k).replace(/'/g, "\\'");
 
       const baseTitle =
@@ -690,7 +705,7 @@ function renderDossierCard() {
   const isProb = tier === "prob";
   const probEnd = getProbationEndDate(profile.startDate) || "—";
   const shiftRange = sched.startTime && sched.endTime ? `${sched.startTime} - ${sched.endTime}` : sched.startTime || "—";
-  const staleInfo = getNoteStalenessInfo(tabObj);
+  const staleInfo = getNoteStalenessInfo(tabObj, activeKey);
   const cliqHref = formatCliqHref(profile.cliqUrl);
   const genderVal = String(profile.gender || "").trim();
 
@@ -1123,6 +1138,7 @@ window.saveAllLogDrafts = async () => {
     const amUpdates = {};
     const updatePromises = dirtyEntries.map(async (entry) => {
       const promises = [];
+      const rowOverridePatch = { updatedAt: Date.now() };
 
       if (tabObj && Array.isArray(tabObj.rows)) {
         const targetRow = tabObj.rows.find((r) => r._sheetRow === entry.sheetRow);
@@ -1158,6 +1174,7 @@ window.saveAllLogDrafts = async () => {
       }
 
       if (entry.notesDirty && entry.notesCol) {
+        rowOverridePatch.notes = entry.notesVal;
         promises.push(
           Promise.race([
             updateSheetCell({
@@ -1172,6 +1189,7 @@ window.saveAllLogDrafts = async () => {
       }
 
       if (entry.flagDirty && entry.flagCol) {
+        rowOverridePatch.flag = entry.flagVal;
         promises.push(
           Promise.race([
             updateSheetCell({
@@ -1186,6 +1204,7 @@ window.saveAllLogDrafts = async () => {
       }
 
       if (entry.amDirty) {
+        rowOverridePatch.amComms = entry.amVal;
         const targetCol = entry.redFlagCol || 7;
         if (entry.tabName) {
           promises.push(
@@ -1204,6 +1223,16 @@ window.saveAllLogDrafts = async () => {
           amUpdates[entry.amKey] = entry.amVal;
         }
       }
+
+      if (!siteRowOverrides[entry.tabKey]) siteRowOverrides[entry.tabKey] = {};
+      siteRowOverrides[entry.tabKey][`row_${entry.sheetRow}`] = {
+        ...(siteRowOverrides[entry.tabKey][`row_${entry.sheetRow}`] || {}),
+        ...rowOverridePatch
+      };
+
+      promises.push(
+        updateSiteData(`rowOverrides/${entry.tabKey}/row_${entry.sheetRow}`, rowOverridePatch)
+      );
 
       await Promise.all(promises);
       delete logDrafts[getLogRowDraftKey(entry.tabKey, entry.sheetRow)];
@@ -1462,6 +1491,7 @@ function renderActiveTab() {
     ? rows
         .map((row) => {
           const rowDraft = logDrafts[getLogRowDraftKey(activeKey, row._sheetRow)] || {};
+          const override = getRowOverride(activeKey, row._sheetRow);
           const rowIsDirty = Boolean(rowDraft.notesDirty || rowDraft.flagDirty || rowDraft.amDirty);
           const dateValForRow = String(row[dateKey] || "").trim();
 
@@ -1532,7 +1562,9 @@ function renderActiveTab() {
               }
 
               if (lowerHeader === "flag") {
-                const effectiveFlag = rowDraft.flagDirty ? rowDraft.flagVal : serverVal;
+                const resolvedServerFlag =
+                  override && override.flag !== undefined ? override.flag : serverVal;
+                const effectiveFlag = rowDraft.flagDirty ? rowDraft.flagVal : resolvedServerFlag;
                 const flagStyle = getFlagSelectStyle(effectiveFlag);
                 const upperVal = String(effectiveFlag || "").trim().toUpperCase();
                 return `
@@ -1551,10 +1583,14 @@ function renderActiveTab() {
               }
 
               if (lowerHeader === "notes") {
-                const effectiveNote = rowDraft.notesDirty ? rowDraft.notesVal : serverVal;
+                const resolvedServerNote =
+                  override && override.notes !== undefined ? override.notes : serverVal;
+                const effectiveNote = rowDraft.notesDirty ? rowDraft.notesVal : resolvedServerNote;
                 const amKey = `${activeKey}_row_${row._sheetRow}`;
                 const serverRedFlag =
-                  row[redFlagKey] !== undefined
+                  override && override.amComms !== undefined
+                    ? override.amComms
+                    : row[redFlagKey] !== undefined
                     ? row[redFlagKey]
                     : row[rawRedFlagHeader] !== undefined
                     ? row[rawRedFlagHeader]

@@ -47,6 +47,7 @@ let wsLogDrafts = {};
 let isSavingWsLogs = false;
 let hasDeferredWsRender = false;
 let savingInlineFlagKeys = new Set();
+let renderedRowsByKey = new Map();
 
 let timeOffData = null;
 let kitsuneMemberNames = new Set();
@@ -110,6 +111,219 @@ window.autoResizeWsNote = (el) => {
   el.style.height = "auto";
   el.style.height = el.scrollHeight + "px";
 };
+
+// ============================================================================
+// RUNNING MON–FRI WEEK HOURS CALCULATOR (ANCHORED TO SELECTED SESSION DATE)
+// ============================================================================
+function getMonToFriRunningWindow(sessionDateStr) {
+  const anchorIso = parseFlexibleDateToIso(sessionDateStr);
+  if (!anchorIso) return null;
+
+  const anchorDate = new Date(`${anchorIso}T00:00:00`);
+  if (isNaN(anchorDate.getTime())) return null;
+
+  // getDay(): 0 = Sun, 1 = Mon, 2 = Tue, 3 = Wed, 4 = Thu, 5 = Fri, 6 = Sat
+  const dow = anchorDate.getDay();
+  const diffFromMon = dow === 0 ? 6 : dow - 1;
+
+  const monday = new Date(anchorDate);
+  monday.setDate(anchorDate.getDate() - diffFromMon);
+
+  const friday = new Date(monday);
+  friday.setDate(monday.getDate() + 4);
+
+  const monIso = toLocalIsoDate(monday);
+  const friIso = toLocalIsoDate(friday);
+
+  // Cap upper bound at Friday (so Thu -> Mon..Thu, Fri/Sat/Sun -> Mon..Fri)
+  const endIso = anchorIso < friIso ? anchorIso : friIso;
+
+  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const endDayLabel = dow === 0 || dow === 6 ? "Fri" : dayNames[dow];
+
+  return {
+    monIso,
+    endIso,
+    rangeLabel: monIso === endIso ? "Mon" : `Mon–${endDayLabel}`
+  };
+}
+
+function formatSecondsAsHoursMins(totalSec) {
+  const s = Math.max(0, Math.round(Number(totalSec) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  return `${hrs}:${String(mins).padStart(2, "0")}`;
+}
+
+function computeMemberWeekRunningHours(memberName, tabKey, tabObj) {
+  const win = getMonToFriRunningWindow(selectedDate);
+  if (!win) return { formatted: "—", rangeLabel: "Mon–Fri", totalSeconds: 0 };
+
+  const secByDateIso = new Map();
+
+  // 1. Collect daily hours from the VA's Google Sheet tab
+  if (tabObj && Array.isArray(tabObj.rows)) {
+    const headers = tabObj.headers || [];
+    const cleanHeaders = tabObj.cleanHeaders || [];
+    const dateIdx = headers.findIndex((h, idx) => idx === 0 || /week|date/i.test(h));
+    const dateKey = dateIdx !== -1 ? cleanHeaders[dateIdx] : cleanHeaders[0] || "Date";
+    const hrsIdx = headers.findIndex((h) => /hours/i.test(h));
+    const hrsKey = hrsIdx !== -1 ? cleanHeaders[hrsIdx] : "";
+    const rawHrsHeader = hrsIdx !== -1 ? headers[hrsIdx] : "Hours";
+
+    tabObj.rows.forEach((row) => {
+      const iso = parseFlexibleDateToIso(row[dateKey] || row.Date || row.Week);
+      if (!iso || iso < win.monIso || iso > win.endIso) return;
+
+      const rawVal =
+        hrsKey && row[hrsKey] !== undefined
+          ? row[hrsKey]
+          : row[rawHrsHeader] !== undefined
+          ? row[rawHrsHeader]
+          : row[rawHrsHeader.toLowerCase()] || row["hours"] || "";
+
+      const sec = parseDurationToSeconds(rawVal);
+      if (sec > 0) secByDateIso.set(iso, sec);
+    });
+  }
+
+  // 2. Merge/fill from synced Hubstaff session rows (e.g., today's live hours before Sheet syncs)
+  const clean = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
+  const mClean = clean(memberName);
+  const fnClean = clean((tabObj && tabObj.fullName) || "");
+  const tnClean = clean((tabObj && tabObj.tabName) || "");
+  const firstTwo = (fnClean || mClean).split(" ").slice(0, 2).join(" ");
+
+  const baseRows = isUsingManualPaste ? pastedRows : allFirebaseRows;
+  baseRows.forEach((hr) => {
+    const iso = parseFlexibleDateToIso(hr.date);
+    if (!iso || iso < win.monIso || iso > win.endIso) return;
+
+    const hMember = clean(hr.member);
+    const isMatch =
+      (mClean && hMember === mClean) ||
+      (fnClean && hMember === fnClean) ||
+      (tnClean && hMember === tnClean) ||
+      (firstTwo && firstTwo.includes(" ") && hMember.startsWith(firstTwo));
+
+    if (!isMatch) return;
+    const hSec = Number(hr.totalSeconds) || parseDurationToSeconds(hr.totalDuration);
+    if (hSec > (secByDateIso.get(iso) || 0)) {
+      secByDateIso.set(iso, hSec);
+    }
+  });
+
+  let totalSeconds = 0;
+  secByDateIso.forEach((sec) => {
+    totalSeconds += sec;
+  });
+
+  return {
+    formatted: formatSecondsAsHoursMins(totalSeconds),
+    rangeLabel: win.rangeLabel,
+    totalSeconds
+  };
+}
+
+// ============================================================================
+// PORTAL FIXED HOVER CARD (ESCAPES TABLE ROW STACKING & OVERFLOW CLIPPING)
+// ============================================================================
+function getWsHoverPopoverEl() {
+  let pop = document.getElementById("ws-member-hover-popover");
+  if (!pop) {
+    pop = document.createElement("div");
+    pop.id = "ws-member-hover-popover";
+    pop.style.cssText =
+      "position:fixed;z-index:99999;pointer-events:none;display:none;width:345px;";
+    pop.className =
+      "bg-slate-950 border border-teal-600/80 rounded-xl p-3.5 shadow-[0_20px_50px_rgba(0,0,0,0.9)] space-y-2.5 text-left whitespace-normal font-normal";
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+
+window.showWsMemberHover = (triggerEl, rowKey) => {
+  const r = renderedRowsByKey.get(rowKey);
+  if (!r || !triggerEl) return;
+
+  const pop = getWsHoverPopoverEl();
+  const shiftTypeLabel = (r._sched && r._sched.shiftType) || "Full Time";
+  const ov = r._overviewVa || {};
+  const ovCoachingFocus = ov.coachingFocus || "On track";
+  const ovActivity = ov.avgActivity || "-";
+  const ovAvgHrs = ov.avgHrsPerDay || "-";
+  const weekInfo = r._weekHours || { formatted: "—", rangeLabel: "Mon–Fri" };
+  const rowMeta = r._flagMeta || {};
+  const hasNote = Boolean(rowMeta.hasNote);
+  const noteText = rowMeta.noteText || "";
+
+  pop.innerHTML = `
+    <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
+      <span class="text-[11px] font-bold uppercase tracking-wider text-teal-300">${escapeHtml(r.member)}</span>
+      <span class="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200">${escapeHtml(shiftTypeLabel)}</span>
+    </div>
+
+    <div class="grid grid-cols-3 gap-1.5 pt-0.5 text-center font-mono">
+      <div class="bg-slate-900 border border-slate-800 rounded-lg p-1.5">
+        <span class="block text-[9px] text-slate-400 font-sans">Activity (7d)</span>
+        <div class="mt-0.5 text-xs">${ovActivity !== "-" ? formatConditionalActivityBadge(ovActivity) : '<span class="text-slate-400">-</span>'}</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-lg p-1.5">
+        <span class="block text-[9px] text-slate-400 font-sans">Avg Hrs / Day</span>
+        <strong class="text-xs text-teal-300">${escapeHtml(ovAvgHrs)}</strong>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-lg p-1.5">
+        <span class="block text-[9px] text-slate-400 font-sans">Week (${escapeHtml(weekInfo.rangeLabel)})</span>
+        <strong class="text-xs text-sky-300">${escapeHtml(weekInfo.formatted)}</strong>
+      </div>
+    </div>
+
+    <div class="text-[11px] flex items-center justify-between gap-2 pt-0.5">
+      <span class="text-slate-400">Coaching Focus:</span>
+      <span>${formatHoverCoachingFocus(ovCoachingFocus)}</span>
+    </div>
+
+    <div class="pt-1.5 border-t border-slate-800/80 text-[11px] space-y-1">
+      <div class="flex items-center justify-between">
+        <span class="text-slate-400 font-semibold">Shift Note (${escapeHtml(selectedDate)}):</span>
+        <span class="text-[10px] font-mono ${hasNote ? "text-emerald-400" : "text-slate-500"}">
+          ${hasNote ? "✓ Logged" : "None yet"}
+        </span>
+      </div>
+      ${
+        hasNote
+          ? `<p class="text-[11px] text-slate-200 bg-slate-900 border border-slate-800 rounded-lg p-2 leading-snug line-clamp-4">${escapeHtml(noteText)}</p>`
+          : ""
+      }
+    </div>
+  `;
+
+  pop.style.display = "block";
+  const rect = triggerEl.getBoundingClientRect();
+  const popHeight = pop.offsetHeight || 195;
+  const popWidth = pop.offsetWidth || 345;
+
+  let left = Math.min(rect.left, window.innerWidth - popWidth - 16);
+  left = Math.max(12, left);
+
+  let top = rect.top - popHeight - 8;
+  if (top < 72) {
+    top = rect.bottom + 8;
+  }
+  if (top + popHeight > window.innerHeight - 12) {
+    top = Math.max(12, window.innerHeight - popHeight - 12);
+  }
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+};
+
+window.hideWsMemberHover = () => {
+  const pop = document.getElementById("ws-member-hover-popover");
+  if (pop) pop.style.display = "none";
+};
+
+window.addEventListener("scroll", window.hideWsMemberHover, true);
 
 function isWsActivelyEditing() {
   if (isSavingWsLogs || savingInlineFlagKeys.size > 0) return true;
@@ -219,6 +433,7 @@ if (hsUnhideAllBtn) {
 }
 
 window.hideWsMember = (memberName, tabKey = "") => {
+  window.hideWsMemberHover();
   const norm = String(memberName || "").trim().toLowerCase();
   const normTab = String(tabKey || "").trim().toLowerCase();
   if (!norm && !normTab) return;
@@ -238,6 +453,7 @@ window.hideWsMember = (memberName, tabKey = "") => {
 };
 
 window.unhideWsMember = (memberName, tabKey = "") => {
+  window.hideWsMemberHover();
   const norm = String(memberName || "").trim().toLowerCase();
   const normTab = String(tabKey || "").trim().toLowerCase();
   const setObj = getWsHiddenSet();
@@ -360,6 +576,7 @@ filterSubmittedBtn.addEventListener("click", () => setTimeOffFilterMode("submitt
 filterAllBtn.addEventListener("click", () => setTimeOffFilterMode("all"));
 
 function setViewMode(mode) {
+  window.hideWsMemberHover();
   currentViewMode = mode;
   if (mode === "sessions") {
     viewSessionsEl.classList.remove("hidden");
@@ -385,6 +602,12 @@ if (toKitsuneOnlyEl) {
   toKitsuneOnlyEl.addEventListener("change", () => {
     renderTimeOffTable();
   });
+}
+
+function getRowOverrideForSheetRow(tabKey, sheetRow) {
+  const allOverrides = (latestDashboardData.siteData && latestDashboardData.siteData.rowOverrides) || {};
+  const tabOverrides = allOverrides[tabKey] || {};
+  return tabOverrides[`row_${sheetRow}`] || null;
 }
 
 subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) => {
@@ -696,12 +919,14 @@ document.getElementById("hs-paste-parse-btn").addEventListener("click", () => {
 });
 
 window.toggleSessionDetails = (rowKey) => {
+  window.hideWsMemberHover();
   if (expandedRowKeys.has(rowKey)) expandedRowKeys.delete(rowKey);
   else expandedRowKeys.add(rowKey);
   withWsFocusPreserved(() => renderSelectedDateView());
 };
 
 window.toggleWsAlignAccordion = (rowKey) => {
+  window.hideWsMemberHover();
   expandedAlignMemberKey = expandedAlignMemberKey === rowKey ? null : rowKey;
   withWsFocusPreserved(() => renderSelectedDateView());
 };
@@ -717,7 +942,7 @@ function formatSeconds(sec) {
 function parseDurationToSeconds(str) {
   const parts = String(str || "").trim().split(":").map(Number);
   if (parts.length === 3) return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0);
-  if (parts.length === 2) return (parts[0] || 0) * 60 + (parts[1] || 0);
+  if (parts.length === 2) return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60;
   return 0;
 }
 
@@ -1068,18 +1293,19 @@ function populateStartTimeFilterDropdown(enrichedRows) {
 }
 
 /**
- * Resolves full Sheet row & Flag column metadata for a VA on the selected Session Date
- * so the Flag dropdown can save inline on the fly.
+ * Resolves full Sheet row, Flag column, and live Notes metadata for a VA on selectedDate.
  */
-function getMemberFlagMetaForSelectedDate(tabKey, tabObj) {
+function getMemberRowMetaForSelectedDate(tabKey, tabObj) {
   if (!tabObj || !selectedDate) {
-    return { value: "", editable: false, sheetRow: 0, flagCol: 0, flagKey: "", tabName: "" };
+    return { value: "", noteText: "", hasNote: false, editable: false, sheetRow: 0, flagCol: 0, flagKey: "", tabName: "" };
   }
   const resolvedRow = resolveSheetRowForSessionDate(tabObj, selectedDate);
   const row = resolvedRow ? resolvedRow.row : null;
   if (!row) {
     return {
       value: "",
+      noteText: "",
+      hasNote: false,
       editable: false,
       sheetRow: 0,
       flagCol: 0,
@@ -1096,20 +1322,43 @@ function getMemberFlagMetaForSelectedDate(tabKey, tabObj) {
   const flagCol = flagIdx !== -1 ? colIndices[flagIdx] : 0;
   const rawFlagHeader = flagIdx !== -1 ? headers[flagIdx] : "Flag";
 
+  const notesIdx = headers.findIndex((h) => h.toLowerCase() === "notes");
+  const notesKey = notesIdx !== -1 ? cleanHeaders[notesIdx] : "";
+  const rawNotesHeader = notesIdx !== -1 ? headers[notesIdx] : "Notes";
+
   const rDraft = tabKey ? wsLogDrafts[getWsRowDraftKey(tabKey, row._sheetRow)] || {} : {};
+  const override = tabKey ? getRowOverrideForSheetRow(tabKey, row._sheetRow) : null;
+
   const serverFlag =
-    row[flagKey] !== undefined
+    override && override.flag !== undefined
+      ? override.flag
+      : row[flagKey] !== undefined
       ? row[flagKey]
       : row[rawFlagHeader] !== undefined
       ? row[rawFlagHeader]
       : row[rawFlagHeader.toLowerCase()] || row["flag"] || "";
 
-  const effectiveVal = rDraft.flagDirty
+  const serverNote =
+    override && override.notes !== undefined
+      ? override.notes
+      : row[notesKey] !== undefined
+      ? row[notesKey]
+      : row[rawNotesHeader] !== undefined
+      ? row[rawNotesHeader]
+      : row[rawNotesHeader.toLowerCase()] || row["notes"] || "";
+
+  const effectiveFlag = rDraft.flagDirty
     ? String(rDraft.flagVal || "").trim()
     : String(serverFlag || "").trim();
 
+  const effectiveNote = rDraft.notesDirty
+    ? String(rDraft.notesVal || "").trim()
+    : String(serverNote || "").trim();
+
   return {
-    value: effectiveVal,
+    value: effectiveFlag,
+    noteText: effectiveNote,
+    hasNote: effectiveNote.length > 0,
     editable: Boolean(flagCol && row._sheetRow),
     sheetRow: row._sheetRow || 0,
     flagCol,
@@ -1166,7 +1415,6 @@ window.updateWsFlagInline = async (tabKey, tabName, sheetRow, flagCol, newValue,
     selectEl.className = `px-2.5 py-0.5 rounded-full text-[11px] border text-center opacity-60 cursor-wait transition ${getInlineFlagPillStyle(newValue)}`;
   }
 
-  // Optimistically update local selectedTabData row & clear any pending flag draft on that row
   const selectedTabData = latestDashboardData.selectedTabData || {};
   const tabObj = selectedTabData[tabKey];
   if (tabObj && Array.isArray(tabObj.rows)) {
@@ -1181,6 +1429,15 @@ window.updateWsFlagInline = async (tabKey, tabName, sheetRow, flagCol, newValue,
     }
   }
 
+  if (!latestDashboardData.siteData) latestDashboardData.siteData = {};
+  if (!latestDashboardData.siteData.rowOverrides) latestDashboardData.siteData.rowOverrides = {};
+  if (!latestDashboardData.siteData.rowOverrides[tabKey]) latestDashboardData.siteData.rowOverrides[tabKey] = {};
+  latestDashboardData.siteData.rowOverrides[tabKey][`row_${sheetRow}`] = {
+    ...(latestDashboardData.siteData.rowOverrides[tabKey][`row_${sheetRow}`] || {}),
+    flag: newValue,
+    updatedAt: Date.now()
+  };
+
   const draftKey = getWsRowDraftKey(tabKey, sheetRow);
   if (wsLogDrafts[draftKey]) {
     delete wsLogDrafts[draftKey].flagDirty;
@@ -1193,17 +1450,23 @@ window.updateWsFlagInline = async (tabKey, tabName, sheetRow, flagCol, newValue,
   }
 
   try {
-    await Promise.race([
-      updateSheetCell({
-        tabName,
-        sheetRow,
-        colIndex: flagCol,
-        value: newValue
-      }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Sheet update timeout")), 10000))
+    await Promise.all([
+      Promise.race([
+        updateSheetCell({
+          tabName,
+          sheetRow,
+          colIndex: flagCol,
+          value: newValue
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Sheet update timeout")), 10000))
+      ]),
+      updateSiteData(`rowOverrides/${tabKey}/row_${sheetRow}`, {
+        flag: newValue,
+        updatedAt: Date.now()
+      })
     ]);
 
-    showWsToast(`✓ Updated ${tabName}'s Flag to "${newValue || "-"}" in Google Sheets!`);
+    showWsToast(`✓ Updated ${tabName}'s Flag to "${newValue || "-"}" (synced to Dossier)!`);
   } catch (err) {
     showWsToast(`⚠️ Error updating Flag: ${err.message}`);
   } finally {
@@ -1490,6 +1753,7 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
 
   if (row) {
     const rDraft = wsLogDrafts[getWsRowDraftKey(tabKey, row._sheetRow)] || {};
+    const override = getRowOverrideForSheetRow(tabKey, row._sheetRow);
     const isDirty = Boolean(rDraft.notesDirty || rDraft.flagDirty || rDraft.amDirty);
 
     const dateVal = dateIdx !== -1 ? row[cleanHeaders[dateIdx]] || "" : "";
@@ -1502,14 +1766,18 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
     const rawRedFlagHeader = redFlagIdx !== -1 ? headers[redFlagIdx] : "RED FLAG COMMS";
 
     const serverNote =
-      row[notesKey] !== undefined
+      override && override.notes !== undefined
+        ? override.notes
+        : row[notesKey] !== undefined
         ? row[notesKey]
         : row[rawNotesHeader] !== undefined
         ? row[rawNotesHeader]
         : row[rawNotesHeader.toLowerCase()] || row["notes"] || "";
 
     const serverFlag =
-      row[flagKey] !== undefined
+      override && override.flag !== undefined
+        ? override.flag
+        : row[flagKey] !== undefined
         ? row[flagKey]
         : row[rawFlagHeader] !== undefined
         ? row[rawFlagHeader]
@@ -1517,7 +1785,9 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
 
     const amKey = `${tabKey}_row_${row._sheetRow}`;
     const serverRedFlag =
-      row[redFlagKey] !== undefined
+      override && override.amComms !== undefined
+        ? override.amComms
+        : row[redFlagKey] !== undefined
         ? row[redFlagKey]
         : row[rawRedFlagHeader] !== undefined
         ? row[rawRedFlagHeader]
@@ -1568,7 +1838,7 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
         ${
           notesCol
             ? `<div class="space-y-2">
-                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Notes &amp; Tags (Syncs to Sheet)</label>
+                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Notes &amp; Tags (Syncs to Sheet &amp; Dossier)</label>
                 <textarea id="ws-note-box-${row._sheetRow}" rows="1"
                           oninput="window.autoResizeWsNote(this); window.stageWsNoteEdit('${safeTabKey}', '${tabObj.tabName}', ${row._sheetRow}, ${notesCol}, this.value)"
                           placeholder="Add TL note..."
@@ -1680,7 +1950,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
 
   isSavingWsLogs = true;
   updateWsSaveBtnUI(tabKey);
-  showWsToast(`Saving ${dirtyEntries.length} modified row(s) to Google Sheets...`);
+  showWsToast(`Saving ${dirtyEntries.length} modified row(s) to Google Sheets & VA Dossier...`);
 
   try {
     const selectedTabData = latestDashboardData.selectedTabData || {};
@@ -1689,6 +1959,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
 
     const updatePromises = dirtyEntries.map(async (entry) => {
       const promises = [];
+      const rowOverridePatch = { updatedAt: Date.now() };
 
       if (tabObj && Array.isArray(tabObj.rows)) {
         const targetRow = tabObj.rows.find((r) => r._sheetRow === entry.sheetRow);
@@ -1718,6 +1989,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
       }
 
       if (entry.notesDirty && entry.notesCol) {
+        rowOverridePatch.notes = entry.notesVal;
         promises.push(
           Promise.race([
             updateSheetCell({
@@ -1732,6 +2004,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
       }
 
       if (entry.flagDirty && entry.flagCol) {
+        rowOverridePatch.flag = entry.flagVal;
         promises.push(
           Promise.race([
             updateSheetCell({
@@ -1746,6 +2019,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
       }
 
       if (entry.amDirty) {
+        rowOverridePatch.amComms = entry.amVal;
         const targetCol = entry.redFlagCol || 7;
         if (entry.tabName) {
           promises.push(
@@ -1765,6 +2039,20 @@ window.saveAllWsLogDrafts = async (tabKey) => {
         }
       }
 
+      if (!latestDashboardData.siteData) latestDashboardData.siteData = {};
+      if (!latestDashboardData.siteData.rowOverrides) latestDashboardData.siteData.rowOverrides = {};
+      if (!latestDashboardData.siteData.rowOverrides[entry.tabKey]) {
+        latestDashboardData.siteData.rowOverrides[entry.tabKey] = {};
+      }
+      latestDashboardData.siteData.rowOverrides[entry.tabKey][`row_${entry.sheetRow}`] = {
+        ...(latestDashboardData.siteData.rowOverrides[entry.tabKey][`row_${entry.sheetRow}`] || {}),
+        ...rowOverridePatch
+      };
+
+      promises.push(
+        updateSiteData(`rowOverrides/${entry.tabKey}/row_${entry.sheetRow}`, rowOverridePatch)
+      );
+
       await Promise.all(promises);
       delete wsLogDrafts[getWsRowDraftKey(entry.tabKey, entry.sheetRow)];
     });
@@ -1775,7 +2063,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
       await updateSiteData("amComms", amUpdates);
     }
 
-    showWsToast(`✓ Saved all ${dirtyEntries.length} row(s) to Google Sheets!`);
+    showWsToast(`✓ Saved & synced ${dirtyEntries.length} row(s) to Google Sheets & VA Dossier!`);
   } catch (err) {
     showWsToast(`Error saving logs: ${err.message}`);
   } finally {
@@ -1787,6 +2075,7 @@ window.saveAllWsLogDrafts = async (tabKey) => {
 };
 
 function renderSelectedDateView() {
+  window.hideWsMemberHover();
   const tbody = document.getElementById("hs-tbody");
   const baseRows = isUsingManualPaste ? pastedRows : allFirebaseRows;
   const rawRowsForDay = selectedDate
@@ -1813,16 +2102,18 @@ function renderSelectedDateView() {
     if (isHidden) activeHiddenCount++;
 
     const overviewVa = resolveOverviewVaForMember(r.member, tabKey, tabObj);
-    const flagMeta = getMemberFlagMetaForSelectedDate(tabKey, tabObj);
+    const rowMeta = getMemberRowMetaForSelectedDate(tabKey, tabObj);
+    const weekHours = computeMemberWeekRunningHours(r.member, tabKey, tabObj);
 
     return {
       ...r,
       _isPresent: true,
       _statusType: "present",
       _tabKey: tabKey,
-      _flag: flagMeta.value,
-      _flagMeta: flagMeta,
+      _flag: rowMeta.value,
+      _flagMeta: rowMeta,
       _overviewVa: overviewVa,
+      _weekHours: weekHours,
       _isHidden: isHidden,
       _sched: getMemberTimeOnlySchedule(r.member, tabObj)
     };
@@ -1834,7 +2125,7 @@ function renderSelectedDateView() {
     Object.entries(selectedTabData).forEach(([tabKey, tabObj]) => {
       if (!tabObj || matchedTabKeys.has(tabKey)) return;
       const profile = siteProfiles[tabKey] || {};
-      if (profile.active === false) return; // Skip VAs explicitly marked INACTIVE in Dossier
+      if (profile.active === false) return;
 
       const displayName = String(tabObj.fullName || tabObj.tabName || tabKey).trim();
       const normName = displayName.toLowerCase();
@@ -1851,7 +2142,8 @@ function renderSelectedDateView() {
         selectedDate
       );
       const overviewVa = resolveOverviewVaForMember(displayName, tabKey, tabObj);
-      const flagMeta = getMemberFlagMetaForSelectedDate(tabKey, tabObj);
+      const rowMeta = getMemberRowMetaForSelectedDate(tabKey, tabObj);
+      const weekHours = computeMemberWeekRunningHours(displayName, tabKey, tabObj);
 
       missingEnriched.push({
         key: `${selectedDate}__absent__${tabKey}`,
@@ -1864,13 +2156,14 @@ function renderSelectedDateView() {
         avgActivityPct: 0,
         sessions: [],
         _isPresent: false,
-        _statusType: statusEval.statusType, // "absent" | "leave" | "upcoming"
+        _statusType: statusEval.statusType,
         _leavePolicy: statusEval.policy || "",
         _leaveReason: statusEval.reason || "",
         _tabKey: tabKey,
-        _flag: flagMeta.value,
-        _flagMeta: flagMeta,
+        _flag: rowMeta.value,
+        _flagMeta: rowMeta,
         _overviewVa: overviewVa,
+        _weekHours: weekHours,
         _isHidden: isHidden,
         _sched: schedObj
       });
@@ -1918,6 +2211,7 @@ function renderSelectedDateView() {
       const schedStr = r._sched ? `${r._sched.label} ${r._sched.shiftType}` : "";
       const focusStr = (r._overviewVa && r._overviewVa.coachingFocus) || "";
       const flagStr = r._flag || "";
+      const noteStr = (r._flagMeta && r._flagMeta.noteText) || "";
       const statusStr =
         r._statusType === "leave"
           ? `on leave ${r._leavePolicy}`
@@ -1926,7 +2220,7 @@ function renderSelectedDateView() {
           : r._isPresent
           ? "present"
           : "not present absent";
-      const haystack = `${r.member || ""} ${flagStr} ${schedStr} ${projStr} ${statusStr} ${focusStr}`.toLowerCase();
+      const haystack = `${r.member || ""} ${flagStr} ${noteStr} ${schedStr} ${projStr} ${statusStr} ${focusStr}`.toLowerCase();
       if (!haystack.includes(hsSearchQuery)) return false;
     }
     return true;
@@ -1949,6 +2243,9 @@ function renderSelectedDateView() {
     }
     return String(va).localeCompare(String(vb)) * dirMult;
   });
+
+  renderedRowsByKey.clear();
+  rowsForDay.forEach((r) => renderedRowsByKey.set(r.key, r));
 
   // 5. KPIs reflect present members only
   const presentFilteredRows = rowsForDay.filter((r) => r._isPresent);
@@ -1989,12 +2286,10 @@ function renderSelectedDateView() {
       const isAlignExpanded = expandedAlignMemberKey === r.key;
       const sessions = Array.isArray(r.sessions) ? r.sessions : [];
       const schedLabel = r._sched ? r._sched.label : "—";
-      const shiftTypeLabel = (r._sched && r._sched.shiftType) || "Full Time";
 
-      const ov = r._overviewVa || {};
-      const ovCoachingFocus = ov.coachingFocus || "On track";
-      const ovActivity = ov.avgActivity || "-";
-      const ovAvgHrs = ov.avgHrsPerDay || "-";
+      const rowMeta = r._flagMeta || {};
+      const hasNote = Boolean(rowMeta.hasNote);
+      const isUnflaggedWithNote = hasNote && !String(r._flag || "").trim();
 
       let presenceBadgeHtml = "";
       if (!r._isPresent) {
@@ -2007,6 +2302,18 @@ function renderSelectedDateView() {
           presenceBadgeHtml = `<span title="No Hubstaff session logged for this date" class="inline-flex items-center px-2 py-0.2 rounded-full text-[10px] font-bold bg-rose-950/90 text-rose-300 border border-rose-700">⚠️ Not Present</span>`;
         }
       }
+
+      const noteIndicatorBadgeHtml = hasNote
+        ? `<button type="button"
+                   onclick="window.toggleWsAlignAccordion('${safeKey}')"
+                   class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-semibold border transition cursor-pointer ${
+                     isUnflaggedWithNote
+                       ? "bg-amber-950/90 text-amber-300 border-amber-700 hover:bg-amber-900"
+                       : "bg-sky-950/80 text-sky-300 border-sky-800 hover:bg-sky-900"
+                   }">
+             📝 Note
+           </button>`
+        : "";
 
       const alignDrawerRow = isAlignExpanded
         ? `<tr class="bg-slate-950/95 border-b border-teal-800/60">
@@ -2080,40 +2387,18 @@ function renderSelectedDateView() {
               }
             </div>
           </td>
-          <td class="px-4 py-2.5 font-bold whitespace-nowrap relative group">
-            <div class="flex items-center gap-2">
+          <td class="px-4 py-2.5 font-bold whitespace-nowrap">
+            <div class="inline-flex items-center gap-2"
+                 onmouseenter="window.showWsMemberHover(this, '${safeKey}')"
+                 onmouseleave="window.hideWsMemberHover()">
               <a href="va-detail.html#tab=${encodeURIComponent(r._tabKey || r.member)}&name=${encodeURIComponent(r.member)}"
                  onclick="try { sessionStorage.setItem('kitsune_target_tab', JSON.stringify({ id: '${safeTabKey}', name: '${safeMember}' })); } catch (_) {}"
-                 title="Open ${escapeHtml(r.member)}'s VA Dossier"
                  class="${r._isPresent ? "text-white hover:text-teal-300" : "text-slate-300 hover:text-teal-300"} underline decoration-dotted decoration-teal-700 hover:decoration-teal-400 underline-offset-4 transition-colors cursor-pointer">
                 ${escapeHtml(r.member)}
               </a>
               ${presenceBadgeHtml}
+              ${noteIndicatorBadgeHtml}
               ${r._isHidden ? '<span class="text-[9px] px-1.5 py-0.2 rounded bg-slate-800 text-amber-300 border border-amber-700/60 font-mono">HIDDEN</span>' : ""}
-            </div>
-
-            <!-- Floating Overview Hover Card (Coaching Focus, FT/PT, 7d Activity, Avg Hrs) -->
-            <div class="hidden group-hover:block absolute left-4 bottom-full mb-2 z-55 w-72 bg-slate-950/95 backdrop-blur-md border border-teal-700/70 rounded-xl p-3 shadow-2xl pointer-events-none space-y-2 text-left whitespace-normal font-normal">
-              <div class="flex items-center justify-between border-b border-slate-800 pb-1.5">
-                <span class="text-[10px] font-bold uppercase tracking-wider text-teal-300">${escapeHtml(r.member)}</span>
-                <span class="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200">${escapeHtml(shiftTypeLabel)}</span>
-              </div>
-
-              <div class="grid grid-cols-2 gap-2 pt-0.5 text-center font-mono">
-                <div class="bg-slate-900 border border-slate-800 rounded-lg p-1.5">
-                  <span class="block text-[9px] text-slate-400 font-sans">Activity (7d)</span>
-                  <div class="mt-0.5 text-xs">${ovActivity !== "-" ? formatConditionalActivityBadge(ovActivity) : '<span class="text-slate-400">-</span>'}</div>
-                </div>
-                <div class="bg-slate-900 border border-slate-800 rounded-lg p-1.5">
-                  <span class="block text-[9px] text-slate-400 font-sans">Avg Hrs / Day</span>
-                  <strong class="text-xs text-teal-300">${escapeHtml(ovAvgHrs)}</strong>
-                </div>
-              </div>
-
-              <div class="text-[11px] flex items-center justify-between gap-2 pt-0.5">
-                <span class="text-slate-400">Coaching Focus:</span>
-                <span>${formatHoverCoachingFocus(ovCoachingFocus)}</span>
-              </div>
             </div>
           </td>
           <td class="px-3 py-2.5 text-center whitespace-nowrap">
