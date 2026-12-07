@@ -1434,8 +1434,8 @@ function updateWsSaveBtnUI(tabKey) {
     : "💾 Save Log Changes";
   btn.className =
     dirtyCount > 0
-      ? "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-lg ring-2 ring-amber-400/50 transition cursor-pointer"
-      : "px-3 py-1.5 rounded-lg bg-teal-700/80 hover:bg-teal-600 text-white font-semibold text-xs border border-teal-600/60 transition cursor-pointer";
+      ? "px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-lg ring-2 ring-amber-400/50 transition cursor-pointer"
+      : "px-3 py-1 rounded-lg bg-teal-700/80 hover:bg-teal-600 text-white font-semibold text-xs border border-teal-600/60 transition cursor-pointer";
 }
 
 function getFlagSelectStyle(val) {
@@ -1531,7 +1531,7 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
 
     shiftCardHtml = `
       <div class="bg-slate-950 border ${isDirty ? "border-amber-500/60" : "border-slate-800"} rounded-xl p-3 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2 text-xs">
+        <div class="flex flex-wrap items-center justify-start gap-4 border-b border-slate-800/80 pb-2 text-xs">
           <div class="flex flex-wrap items-center gap-3 font-mono">
             <div>
               <span class="text-[10px] text-slate-500 uppercase font-sans block">Sheet Date</span>
@@ -1549,7 +1549,7 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
 
           ${
             flagCol
-              ? `<div class="flex items-center gap-2">
+              ? `<div class="flex items-center gap-2 border-l border-slate-800 pl-3">
                   <span class="text-[10px] font-bold uppercase text-slate-400">Flag:</span>
                   <select onchange="window.stageWsFlagEdit('${safeTabKey}', '${tabObj.tabName}', ${row._sheetRow}, ${flagCol}, this.value, this)"
                           class="px-2.5 py-1 rounded border text-xs cursor-pointer ${getFlagSelectStyle(effectiveFlag)}">
@@ -1576,7 +1576,7 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
                             rDraft.notesDirty ? "border-amber-500/80" : "border-slate-700"
                           } text-xs leading-relaxed text-slate-100 resize-y overflow-hidden focus:border-teal-500 focus:outline-none">${escapeHtml(effectiveNote)}</textarea>
 
-                <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center justify-start gap-2">
                   <button type="button" onclick="window.toggleWsAmRow('${amKey}')"
                           class="text-[10px] font-bold px-2 py-0.5 rounded border cursor-pointer ${
                             effectiveAm.trim()
@@ -1608,25 +1608,20 @@ function buildWsQuickAlignHtml(memberName, forcedTabKey = null) {
   }
 
   return `
-    <div class="bg-slate-900 border border-teal-800/70 rounded-xl p-3 sm:p-4 space-y-3.5 w-full box-border">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="text-xs font-bold text-white uppercase tracking-wider">Quick Align &amp; Logs: <strong class="text-teal-300">${escapeHtml(memberName)}</strong></span>
-          <a href="va-detail.html#tab=${encodeURIComponent(tabKey)}&name=${encodeURIComponent(memberName)}"
-             class="text-xs text-blue-400 hover:text-blue-300 underline">Open Full Dossier ↗</a>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <button id="ws-save-logs-btn-${escapeHtml(tabKey)}" type="button"
-                  onclick="window.saveAllWsLogDrafts('${safeTabKey}')"
-                  class="${
-                    dirtyCount > 0
-                      ? "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-lg ring-2 ring-amber-400/50 transition cursor-pointer"
-                      : "px-3 py-1.5 rounded-lg bg-teal-700/80 hover:bg-teal-600 text-white font-semibold text-xs border border-teal-600/60 transition cursor-pointer"
-                  }">
-            ${dirtyCount > 0 ? `💾 Save Log Changes (${dirtyCount})` : "💾 Save Log Changes"}
-          </button>
-        </div>
+    <div class="sticky left-3 max-w-[calc(100vw-2.5rem)] bg-slate-900 border border-teal-800/70 rounded-xl p-3 sm:p-4 space-y-3.5 box-border">
+      <div class="flex flex-wrap items-center justify-start gap-3 border-b border-slate-800 pb-2.5">
+        <span class="text-xs font-bold text-white uppercase tracking-wider">Quick Align &amp; Logs: <strong class="text-teal-300">${escapeHtml(memberName)}</strong></span>
+        <a href="va-detail.html#tab=${encodeURIComponent(tabKey)}&name=${encodeURIComponent(memberName)}"
+           class="text-xs text-blue-400 hover:text-blue-300 underline">Open Full Dossier ↗</a>
+        <button id="ws-save-logs-btn-${escapeHtml(tabKey)}" type="button"
+                onclick="window.saveAllWsLogDrafts('${safeTabKey}')"
+                class="${
+                  dirtyCount > 0
+                    ? "px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-lg ring-2 ring-amber-400/50 transition cursor-pointer"
+                    : "px-3 py-1 rounded-lg bg-teal-700/80 hover:bg-teal-600 text-white font-semibold text-xs border border-teal-600/60 transition cursor-pointer"
+                }">
+          ${dirtyCount > 0 ? `💾 Save Log Changes (${dirtyCount})` : "💾 Save Log Changes"}
+        </button>
       </div>
 
       <div class="space-y-1.5">
