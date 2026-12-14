@@ -31,10 +31,16 @@
         </button>
       </div>
 
-      <a href="https://app.hubstaff.com/organizations/700726/time_off_requests" target="_blank" rel="noreferrer"
-         class="text-xs text-teal-300 hover:text-teal-200 underline">
-        Open Hubstaff Time Off Page ↗
-      </a>
+      <div class="flex flex-wrap items-center gap-4">
+        <a href="https://cliq.zoho.com/company/851333875/chats/CT_2243179554041037264_851333875" target="_blank" rel="noreferrer"
+           class="text-xs text-indigo-300 hover:text-indigo-200 underline">
+          Open Kitsune Cliq Room ↗
+        </a>
+        <a href="https://app.hubstaff.com/organizations/700726/time_off_requests" target="_blank" rel="noreferrer"
+           class="text-xs text-teal-300 hover:text-teal-200 underline">
+          Open Hubstaff Time Off Page ↗
+        </a>
+      </div>
     </div>
 
     <!-- ==================================================================== -->
@@ -73,6 +79,11 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
+          <button id="hs-pull-cliq-btn" type="button"
+                  class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow flex items-center gap-1.5 cursor-pointer">
+            <span>📢 Pull Cliq Reports</span>
+            <span id="hs-cliq-room-badge" class="hidden px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 font-mono text-[10px] font-extrabold">0</span>
+          </button>
           <button id="hs-paste-toggle-btn" type="button"
                   class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold">
             📋 Paste Table Fallback
@@ -247,6 +258,69 @@
       </div>
     </div>
   </main>
+
+  <!-- ====================================================================== -->
+  <!-- CLIQ ROOM REPORTS PREVIEW & VERBATIM APPEND MODAL                      -->
+  <!-- ====================================================================== -->
+  <div id="cliq-room-modal" class="hidden fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-indigo-700/80 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden text-xs">
+      <!-- Modal Header -->
+      <div class="px-5 py-4 bg-indigo-950/80 border-b border-indigo-800/80 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-sm font-bold text-white uppercase tracking-wider">📢 Kitsune Cliq Room Reports (Verbatim)</h2>
+            <span id="cliq-modal-date-pill" class="px-2.5 py-0.5 rounded-full bg-slate-950 border border-indigo-700 text-indigo-200 font-mono text-[11px] font-bold">—</span>
+          </div>
+          <p id="cliq-modal-status-sub" class="text-[11px] text-indigo-300 mt-0.5">
+            Primary Match: Sender User ID (<code class="font-mono">uid</code>) • Verbatim Append to Google Sheets &amp; VA Dossiers
+          </p>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button id="cliq-refetch-now-btn" type="button"
+                  class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer">
+            🔄 Re-Pull from Cliq
+          </button>
+          <button id="cliq-modal-close-btn" type="button"
+                  class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer">
+            ✕ Close
+          </button>
+        </div>
+      </div>
+
+      <!-- Summary Strip -->
+      <div class="px-5 py-2 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+        <span id="cliq-modal-summary-label" class="text-[11px] font-mono text-slate-400">
+          0 report(s) loaded
+        </span>
+        <span class="text-[10px] text-slate-500">
+          Tip: If a VA shows "Unmapped Sender", pick their name once in the dropdown—their Cliq UID will be saved automatically.
+        </span>
+      </div>
+
+      <!-- Preview Cards Container -->
+      <div id="cliq-preview-list" class="p-5 overflow-y-auto space-y-3 flex-1">
+        <p class="text-center text-slate-500 py-8">Loading Cliq room messages for selected date...</p>
+      </div>
+
+      <!-- Modal Footer -->
+      <div class="px-5 py-3.5 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <span class="text-[11px] text-slate-400">
+          Appends <code class="text-indigo-300">📢 [Cliq Room Report]:</code> verbatim to Google Sheets &amp; VA Dossiers
+        </span>
+        <div class="flex items-center gap-2">
+          <button id="cliq-modal-cancel-btn" type="button"
+                  class="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold cursor-pointer">
+            Cancel
+          </button>
+          <button id="cliq-apply-selected-btn" type="button"
+                  class="px-4 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-bold shadow cursor-pointer">
+            ✅ Append Selected to Notes &amp; Sheet
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="./js/hubstaff.js"></script>
 </body>

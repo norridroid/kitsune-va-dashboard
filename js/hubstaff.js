@@ -49,6 +49,12 @@ let hasDeferredWsRender = false;
 let savingInlineFlagKeys = new Set();
 let renderedRowsByKey = new Map();
 
+// Cliq Room Reports state
+let cliqPreviewItems = [];
+let isApplyingCliqReports = false;
+let isWaitingForCliqPull = false;
+let lastObservedCliqFetchTs = 0;
+
 let timeOffData = null;
 let kitsuneMemberNames = new Set();
 
@@ -91,13 +97,26 @@ const filterAllBtn = document.getElementById("to-filter-all");
 const toSearchEl = document.getElementById("to-search-input");
 const toPolicyEl = document.getElementById("to-policy-filter");
 
+// Cliq Room Modal DOM elements
+const hsPullCliqBtn = document.getElementById("hs-pull-cliq-btn");
+const hsCliqRoomBadge = document.getElementById("hs-cliq-room-badge");
+const cliqRoomModalEl = document.getElementById("cliq-room-modal");
+const cliqModalDatePillEl = document.getElementById("cliq-modal-date-pill");
+const cliqModalStatusSubEl = document.getElementById("cliq-modal-status-sub");
+const cliqRefetchNowBtn = document.getElementById("cliq-refetch-now-btn");
+const cliqModalCloseBtn = document.getElementById("cliq-modal-close-btn");
+const cliqModalCancelBtn = document.getElementById("cliq-modal-cancel-btn");
+const cliqPreviewListEl = document.getElementById("cliq-preview-list");
+const cliqModalSummaryLabelEl = document.getElementById("cliq-modal-summary-label");
+const cliqApplySelectedBtn = document.getElementById("cliq-apply-selected-btn");
+
 function showWsToast(msg) {
   let toast = document.getElementById("ws-save-toast");
   if (!toast) {
     toast = document.createElement("div");
     toast.id = "ws-save-toast";
     toast.className =
-      "fixed bottom-5 right-5 z-[60] bg-slate-900 border border-teal-600 text-teal-200 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-2xl";
+      "fixed bottom-5 right-5 z-[80] bg-slate-900 border border-teal-600 text-teal-200 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-2xl";
     document.body.appendChild(toast);
   }
   toast.textContent = msg;
@@ -122,7 +141,6 @@ function getMonToFriRunningWindow(sessionDateStr) {
   const anchorDate = new Date(`${anchorIso}T00:00:00`);
   if (isNaN(anchorDate.getTime())) return null;
 
-  // getDay(): 0 = Sun, 1 = Mon, 2 = Tue, 3 = Wed, 4 = Thu, 5 = Fri, 6 = Sat
   const dow = anchorDate.getDay();
   const diffFromMon = dow === 0 ? 6 : dow - 1;
 
@@ -134,8 +152,6 @@ function getMonToFriRunningWindow(sessionDateStr) {
 
   const monIso = toLocalIsoDate(monday);
   const friIso = toLocalIsoDate(friday);
-
-  // Cap upper bound at Friday (so Thu -> Mon..Thu, Fri/Sat/Sun -> Mon..Fri)
   const endIso = anchorIso < friIso ? anchorIso : friIso;
 
   const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -161,7 +177,6 @@ function computeMemberWeekRunningHours(memberName, tabKey, tabObj) {
 
   const secByDateIso = new Map();
 
-  // 1. Collect daily hours from the VA's Google Sheet tab
   if (tabObj && Array.isArray(tabObj.rows)) {
     const headers = tabObj.headers || [];
     const cleanHeaders = tabObj.cleanHeaders || [];
@@ -187,7 +202,6 @@ function computeMemberWeekRunningHours(memberName, tabKey, tabObj) {
     });
   }
 
-  // 2. Merge/fill from synced Hubstaff session rows (e.g., today's live hours before Sheet syncs)
   const clean = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
   const mClean = clean(memberName);
   const fnClean = clean((tabObj && tabObj.fullName) || "");
@@ -324,6 +338,760 @@ window.hideWsMemberHover = () => {
 };
 
 window.addEventListener("scroll", window.hideWsMemberHover, true);
+
+// ============================================================================
+// ON-DEMAND CLIQ CHATROOM REPORTS (UID PRIMARY MATCH + LINE-LEVEL DELTA MERGE)
+// ============================================================================
+function extractCliqUserIdFromProfile(profile) {
+  if (!profile) return "";
+  if (profile.cliqUserId) return String(profile.cliqUserId).trim();
+  const rawUrl = String(profile.cliqUrl || "").trim();
+  const idMatch = rawUrl.match(/\/chats\/(\d+)/);
+  return idMatch ? idMatch[1] : "";
+}
+
+function resolveTabEntryByCliqSender(senderId, senderName) {
+  const selectedTabData = latestDashboardData.selectedTabData || {};
+  const siteProfiles = (latestDashboardData.siteData && latestDashboardData.siteData.vaProfiles) || {};
+  const cleanUid = String(senderId || "").split("_")[0].trim();
+
+  // 1. PRIMARY MATCH: Sender User ID (uid -> cliqUserId)
+  if (cleanUid && cleanUid !== "unknown") {
+    const matchedTabKey = Object.keys(selectedTabData).find((k) => {
+      const p = siteProfiles[k] || {};
+      const storedUid = extractCliqUserIdFromProfile(p);
+      return storedUid && storedUid === cleanUid;
+    });
+    if (matchedTabKey && selectedTabData[matchedTabKey]) {
+      return {
+        tabKey: matchedTabKey,
+        tabObj: selectedTabData[matchedTabKey],
+        matchedBy: "uid"
+      };
+    }
+  }
+
+  // 2. SECONDARY FALLBACK: Sender Display Name
+  if (senderName) {
+    const byName = resolveTabEntryForMember(senderName);
+    if (byName && byName.tabObj) {
+      return {
+        ...byName,
+        matchedBy: "name"
+      };
+    }
+  }
+
+  return null;
+}
+
+function isCliqNoiseMessage(text) {
+  const t = String(text || "").trim();
+  if (!t) return true;
+  if (/^clocking\s*out[.!]*$/i.test(t)) return true;
+  if (/@all\s+@available/i.test(t) && /CHECK-IN\s*\|/i.test(t)) return true;
+  return false;
+}
+
+function normalizeForVerbatimCompare(str) {
+  return String(str || "")
+    .replace(/\u00A0/g, " ")
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{2,}/g, "\n")
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeLineContentForCompare(line) {
+  return String(line || "")
+    .replace(/\u00A0/g, " ")
+    .replace(/^\[\d{1,2}:\d{2}\s*(?:AM|PM)\]\s*/i, "")
+    .replace(/^[\s•\-*–—]+|^\s*\d+[.)]\s*/g, "")
+    .replace(/[ \t]+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isSectionHeaderLine(trimmedLine) {
+  if (!trimmedLine) return false;
+  if (/^-{3,}$/.test(trimmedLine)) return false;
+  if (trimmedLine.endsWith(":") && trimmedLine.length <= 60) return true;
+  if (/^(sod|sow|eod|check-?in|focus(?:es)?|sow\s+focus(?:es)?|progress|completed\s+tasks?|incomplete\s+tasks?|burning\s+issues?|bottlenecks?|blockers?|notes?)\b[:\s|-]*$/i.test(trimmedLine)) {
+    return true;
+  }
+  return false;
+}
+
+function getExistingNoteTextForTab(tabKey) {
+  const selectedTabData = latestDashboardData.selectedTabData || {};
+  const tabObj = tabKey ? selectedTabData[tabKey] : null;
+  if (!tabObj || !selectedDate) return "";
+
+  const resolvedRow = resolveSheetRowForSessionDate(tabObj, selectedDate);
+  const row = resolvedRow ? resolvedRow.row : null;
+  if (!row) return "";
+
+  const headers = tabObj.headers || [];
+  const cleanHeaders = tabObj.cleanHeaders || [];
+  const notesIdx = headers.findIndex((h) => h.toLowerCase() === "notes");
+  const notesKey = notesIdx !== -1 ? cleanHeaders[notesIdx] : "";
+  const rawNotesHeader = notesIdx !== -1 ? headers[notesIdx] : "Notes";
+  const override = getRowOverrideForSheetRow(tabKey, row._sheetRow);
+
+  return String(
+    override && override.notes !== undefined
+      ? override.notes
+      : row[notesKey] !== undefined
+      ? row[notesKey]
+      : row[rawNotesHeader] !== undefined
+      ? row[rawNotesHeader]
+      : row[rawNotesHeader.toLowerCase()] || row["notes"] || ""
+  ).trim();
+}
+
+/**
+ * Computes the line-level delta between a single incoming Cliq message segment
+ * and the VA's existing Notes cell:
+ * - If existingNote is empty -> returns full segment as new.
+ * - If all content lines already exist in existingNote -> status = "duplicate".
+ * - If some lines exist and some are missing -> status = "partial", returning only missing lines + their parent section headers.
+ */
+function extractDeltaFromMessageSegment(rawMsgText, timePrefix, existingNoteText) {
+  const cleanRaw = String(rawMsgText || "")
+    .replace(/^\[\d{1,2}:\d{2}\s*(?:AM|PM)\]\s*/i, "")
+    .trim();
+  const fullFormatted = `${timePrefix || ""}${cleanRaw}`;
+
+  const normExisting = normalizeForVerbatimCompare(existingNoteText);
+  if (!normExisting) {
+    return {
+      status: "new",
+      deltaFormatted: fullFormatted,
+      fullFormatted,
+      skippedLineCount: 0,
+      addedLineCount: cleanRaw.split(/\r?\n/).filter((l) => l.trim()).length
+    };
+  }
+
+  // Build normalized line set + full-text blob from existing Note for fast & accurate matching
+  const existingLinesSet = new Set(
+    normExisting
+      .split("\n")
+      .map((l) => normalizeLineContentForCompare(l))
+      .filter((l) => l.length >= 4)
+  );
+
+  const isLineAlreadyPresent = (rawLine) => {
+    const normCore = normalizeLineContentForCompare(rawLine);
+    if (!normCore || normCore.length < 4) return false;
+    if (existingLinesSet.has(normCore)) return true;
+    if (normCore.length >= 8 && normExisting.includes(normCore)) return true;
+    return false;
+  };
+
+  // Fast path: entire message block already exists verbatim
+  const normWhole = normalizeForVerbatimCompare(cleanRaw);
+  if (normWhole && normExisting.includes(normWhole)) {
+    return {
+      status: "duplicate",
+      deltaFormatted: "",
+      fullFormatted,
+      skippedLineCount: cleanRaw.split(/\r?\n/).filter((l) => l.trim()).length,
+      addedLineCount: 0
+    };
+  }
+
+  // Line-by-line delta pass with section-header preservation
+  const lines = cleanRaw.split(/\r?\n/);
+  const resultLines = [];
+  let pendingHeader = null;
+  let skippedLineCount = 0;
+  let addedLineCount = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (isSectionHeaderLine(trimmed)) {
+      pendingHeader = line;
+      continue;
+    }
+
+    if (isLineAlreadyPresent(trimmed)) {
+      skippedLineCount++;
+      continue;
+    }
+
+    // Line is missing from existing Notes — attach its section header if one was pending
+    if (pendingHeader !== null) {
+      if (resultLines.length > 0) resultLines.push("");
+      resultLines.push(pendingHeader);
+      pendingHeader = null;
+    }
+    resultLines.push(line);
+    addedLineCount++;
+  }
+
+  if (addedLineCount === 0) {
+    return {
+      status: "duplicate",
+      deltaFormatted: "",
+      fullFormatted,
+      skippedLineCount,
+      addedLineCount: 0
+    };
+  }
+
+  const deltaBody = resultLines.join("\n").trim();
+  const deltaFormatted = `${timePrefix || ""}${deltaBody}`;
+
+  return {
+    status: skippedLineCount > 0 ? "partial" : "new",
+    deltaFormatted,
+    fullFormatted,
+    skippedLineCount,
+    addedLineCount
+  };
+}
+
+function evaluateCliqGroupAgainstNotes(rawMessages, existingNoteText) {
+  const deltaParts = [];
+  const fullParts = [];
+  let totalSkippedLines = 0;
+  let totalAddedLines = 0;
+  let duplicateMsgCount = 0;
+  let partialMsgCount = 0;
+
+  (rawMessages || []).forEach((msgObj) => {
+    const res = extractDeltaFromMessageSegment(
+      msgObj.rawText,
+      msgObj.timePrefix || "",
+      existingNoteText
+    );
+    fullParts.push(res.fullFormatted);
+    totalSkippedLines += res.skippedLineCount;
+    totalAddedLines += res.addedLineCount;
+
+    if (res.status === "duplicate") {
+      duplicateMsgCount++;
+    } else if (res.status === "partial") {
+      partialMsgCount++;
+      deltaParts.push(res.deltaFormatted);
+    } else {
+      deltaParts.push(res.deltaFormatted);
+    }
+  });
+
+  const allAlreadyInNotes = (rawMessages || []).length > 0 && deltaParts.length === 0;
+  const hasPartialOverlap = !allAlreadyInNotes && (partialMsgCount > 0 || duplicateMsgCount > 0);
+  const deltaText = deltaParts.join("\n\n---\n\n");
+  const fullText = fullParts.join("\n\n---\n\n");
+
+  return {
+    allAlreadyInNotes,
+    hasPartialOverlap,
+    totalSkippedLines,
+    totalAddedLines,
+    duplicateMsgCount,
+    partialMsgCount,
+    deltaText,
+    fullText
+  };
+}
+
+function getDayCliqInboxBucket(isoDate) {
+  const inboxAll = (latestDashboardData.siteData && latestDashboardData.siteData.cliqRoomInbox) || {};
+  return (isoDate && inboxAll[isoDate]) || {};
+}
+
+function updateCliqRoomBadgeCount() {
+  if (!hsCliqRoomBadge) return;
+  const iso = parseFlexibleDateToIso(selectedDate);
+  const dayBucket = getDayCliqInboxBucket(iso);
+  const rawMsgs = Object.entries(dayBucket)
+    .filter(([k, m]) => k !== "_lastFetchMeta" && m && !isCliqNoiseMessage(m.text))
+    .map(([, m]) => m);
+
+  if (rawMsgs.length > 0) {
+    hsCliqRoomBadge.textContent = String(rawMsgs.length);
+    hsCliqRoomBadge.classList.remove("hidden");
+  } else {
+    hsCliqRoomBadge.classList.add("hidden");
+  }
+}
+
+function buildCliqPreviewItemsFromInbox() {
+  const iso = parseFlexibleDateToIso(selectedDate);
+  const dayBucket = getDayCliqInboxBucket(iso);
+  const msgs = Object.entries(dayBucket)
+    .filter(([k, m]) => k !== "_lastFetchMeta" && m && !isCliqNoiseMessage(m.text))
+    .map(([msgKey, m]) => ({ msgKey, ...(m || {}) }))
+    .sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
+
+  const grouped = new Map();
+  msgs.forEach((m, idx) => {
+    const resolved = resolveTabEntryByCliqSender(m.senderId, m.senderName);
+    const groupKey = resolved
+      ? `tab__${resolved.tabKey}`
+      : m.senderId
+      ? `uid__${m.senderId}`
+      : `name__${m.senderName || idx}`;
+
+    if (!grouped.has(groupKey)) {
+      grouped.set(groupKey, {
+        id: groupKey,
+        senderId: String(m.senderId || "").split("_")[0].trim(),
+        senderName: m.senderName || "Unknown Sender",
+        tabKey: resolved ? resolved.tabKey : "",
+        matchedBy: resolved ? resolved.matchedBy : "unmatched",
+        rawMessages: [],
+        msgKeys: []
+      });
+    }
+
+    const bucket = grouped.get(groupKey);
+    const timePrefix = m.timeStr ? `[${m.timeStr}] ` : "";
+    bucket.rawMessages.push({
+      rawText: String(m.text || "").trim(),
+      timePrefix
+    });
+    bucket.msgKeys.push(m.msgKey);
+  });
+
+  return Array.from(grouped.values()).map((item) => {
+    const existingNote = item.tabKey ? getExistingNoteTextForTab(item.tabKey) : "";
+    const evalRes = evaluateCliqGroupAgainstNotes(item.rawMessages, existingNote);
+    const mergeMode = evalRes.hasPartialOverlap ? "delta" : "full";
+
+    return {
+      ...item,
+      ...evalRes,
+      existingNote,
+      mergeMode, // "delta" | "full"
+      checked: Boolean(item.tabKey) && !evalRes.allAlreadyInNotes,
+      verbatimText: evalRes.allAlreadyInNotes
+        ? evalRes.fullText
+        : evalRes.hasPartialOverlap
+        ? evalRes.deltaText
+        : evalRes.fullText
+    };
+  });
+}
+
+function triggerCliqUserscriptPull() {
+  const iso = parseFlexibleDateToIso(selectedDate);
+  if (!iso) {
+    showWsToast("⚠️ Select a valid Session Date first.");
+    return;
+  }
+
+  const dayBucket = getDayCliqInboxBucket(iso);
+  lastObservedCliqFetchTs = Number((dayBucket._lastFetchMeta && dayBucket._lastFetchMeta.fetchedAt) || 0);
+  isWaitingForCliqPull = true;
+
+  if (cliqModalDatePillEl) cliqModalDatePillEl.textContent = selectedDate;
+  if (cliqModalStatusSubEl) {
+    cliqModalStatusSubEl.textContent = `⏳ Opening Zoho Cliq room & extracting messages for ${selectedDate}...`;
+  }
+  if (cliqRoomModalEl) cliqRoomModalEl.classList.remove("hidden");
+  if (cliqPreviewListEl) {
+    cliqPreviewListEl.innerHTML = `
+      <div class="bg-slate-950 border border-indigo-700/60 rounded-xl p-8 text-center space-y-2">
+        <div class="text-sm font-bold text-indigo-300 animate-pulse">⏳ Pulling Cliq Room Reports for ${escapeHtml(selectedDate)}...</div>
+        <p class="text-[11px] text-slate-400">
+          Your Tampermonkey script is opening the Kitsune Cliq room, reading all messages for <strong>${escapeHtml(selectedDate)}</strong>, and syncing them back here automatically.
+        </p>
+      </div>`;
+  }
+
+  window.dispatchEvent(
+    new CustomEvent("kitsune-request-cliq-fetch", {
+      detail: {
+        targetDateIso: iso,
+        targetDateLabel: selectedDate
+      }
+    })
+  );
+
+  clearTimeout(window._cliqPullTimeout);
+  window._cliqPullTimeout = setTimeout(() => {
+    if (!isWaitingForCliqPull) return;
+    isWaitingForCliqPull = false;
+    if (cliqModalStatusSubEl) {
+      cliqModalStatusSubEl.textContent =
+        "Primary Match: Sender User ID (uid) • Smart Delta Merge (Extracts missing lines when partial notes exist)";
+    }
+    cliqPreviewItems = buildCliqPreviewItemsFromInbox();
+    renderCliqPreviewList();
+  }, 15000);
+}
+
+window.closeCliqRoomModal = () => {
+  isWaitingForCliqPull = false;
+  clearTimeout(window._cliqPullTimeout);
+  if (cliqRoomModalEl) cliqRoomModalEl.classList.add("hidden");
+};
+
+window.toggleCliqPreviewCheck = (idx, isChecked) => {
+  if (cliqPreviewItems[idx]) {
+    cliqPreviewItems[idx].checked = Boolean(isChecked);
+  }
+};
+
+window.toggleCliqMergeMode = (idx) => {
+  const item = cliqPreviewItems[idx];
+  if (!item) return;
+  if (item.mergeMode === "delta") {
+    item.mergeMode = "full";
+    item.verbatimText = item.fullText;
+  } else {
+    item.mergeMode = "delta";
+    item.verbatimText = item.deltaText || item.fullText;
+  }
+  renderCliqPreviewList();
+};
+
+window.changeCliqPreviewVa = (idx, newTabKey) => {
+  if (!cliqPreviewItems[idx]) return;
+  const item = cliqPreviewItems[idx];
+  item.tabKey = newTabKey;
+
+  const existingNote = newTabKey ? getExistingNoteTextForTab(newTabKey) : "";
+  const evalRes = evaluateCliqGroupAgainstNotes(item.rawMessages, existingNote);
+  Object.assign(item, evalRes);
+  item.existingNote = existingNote;
+  item.mergeMode = evalRes.hasPartialOverlap ? "delta" : "full";
+  item.checked = Boolean(newTabKey) && !evalRes.allAlreadyInNotes;
+  item.verbatimText = evalRes.allAlreadyInNotes
+    ? evalRes.fullText
+    : evalRes.hasPartialOverlap
+    ? evalRes.deltaText
+    : evalRes.fullText;
+
+  renderCliqPreviewList();
+};
+
+window.updateCliqPreviewText = (idx, newText) => {
+  if (cliqPreviewItems[idx]) {
+    cliqPreviewItems[idx].verbatimText = newText;
+  }
+};
+
+function renderCliqPreviewList() {
+  if (!cliqPreviewListEl) return;
+  const selectedTabData = latestDashboardData.selectedTabData || {};
+  const tabEntries = Object.entries(selectedTabData)
+    .filter(([, t]) => Boolean(t))
+    .sort((a, b) =>
+      String(a[1].fullName || a[1].tabName || a[0]).localeCompare(
+        String(b[1].fullName || b[1].tabName || b[0])
+      )
+    );
+
+  if (cliqModalSummaryLabelEl) {
+    const newCount = cliqPreviewItems.filter((i) => i.tabKey && !i.allAlreadyInNotes).length;
+    const partialCount = cliqPreviewItems.filter((i) => i.hasPartialOverlap).length;
+    const upToDateCount = cliqPreviewItems.filter((i) => i.allAlreadyInNotes).length;
+    cliqModalSummaryLabelEl.textContent = `${cliqPreviewItems.length} sender(s) • ${newCount} to append (${partialCount} partial delta) • ${upToDateCount} complete in Notes`;
+  }
+
+  if (!cliqPreviewItems.length) {
+    cliqPreviewListEl.innerHTML = `
+      <div class="bg-slate-950 border border-slate-800 rounded-xl p-6 text-center space-y-2">
+        <p class="text-slate-300 font-semibold">No Cliq room reports found for <span class="text-indigo-300 font-mono">${escapeHtml(selectedDate || "this date")}</span>.</p>
+        <p class="text-[11px] text-slate-400">
+          Make sure your updated <strong>Cliq Daily Report Format Posting (v2.3)</strong> Tampermonkey script is enabled, then click <strong class="text-indigo-300">🔄 Re-Pull from Cliq</strong> above.
+        </p>
+      </div>`;
+    return;
+  }
+
+  cliqPreviewListEl.innerHTML = cliqPreviewItems
+    .map((item, idx) => {
+      const targetTab = item.tabKey ? selectedTabData[item.tabKey] : null;
+      const resolvedRow = targetTab ? resolveSheetRowForSessionDate(targetTab, selectedDate) : null;
+      const hasSheetRow = Boolean(resolvedRow && resolvedRow.row);
+
+      const vaOptionsHtml =
+        `<option value="">-- Select VA to Map --</option>` +
+        tabEntries
+          .map(([k, t]) => {
+            const label = t.fullName ? `${t.fullName} (${t.tabName})` : t.tabName || k;
+            return `<option value="${escapeHtml(k)}" ${k === item.tabKey ? "selected" : ""}>${escapeHtml(label)}</option>`;
+          })
+          .join("");
+
+      const matchBadgeHtml =
+        item.matchedBy === "uid"
+          ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-950 text-emerald-300 border border-emerald-700">✓ UID Match (${escapeHtml(item.senderId)})</span>`
+          : item.tabKey
+          ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-sky-950 text-sky-300 border border-sky-700">Name Match${item.senderId ? ` • Will save UID ${escapeHtml(item.senderId)}` : ""}</span>`
+          : `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-950 text-amber-300 border border-amber-700">⚠️ Unmapped Sender${item.senderId ? ` (${escapeHtml(item.senderId)})` : ""}</span>`;
+
+      const dedupeBadgeHtml = item.allAlreadyInNotes
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-slate-800 text-emerald-300 border border-emerald-700/70">✓ Already in Notes (Skipped)</span>`
+        : item.hasPartialOverlap
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-amber-950/90 text-amber-300 border border-amber-700">✂️ Partial overlap • ${item.totalAddedLines} missing line(s), ${item.totalSkippedLines} already logged</span>`
+        : "";
+
+      const modeToggleHtml = item.hasPartialOverlap
+        ? `<button type="button" onclick="window.toggleCliqMergeMode(${idx})"
+                   class="px-2 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
+                     item.mergeMode === "delta"
+                       ? "bg-amber-950/80 hover:bg-amber-900 text-amber-200 border-amber-700"
+                       : "bg-indigo-950/80 hover:bg-indigo-900 text-indigo-200 border-indigo-700"
+                   }">
+             ${item.mergeMode === "delta" ? "📄 Switch to Full Message" : "✂️ Switch to Missing Lines Only"}
+           </button>`
+        : "";
+
+      const existingPreviewHtml =
+        item.existingNote && (item.hasPartialOverlap || item.allAlreadyInNotes)
+          ? `<details class="bg-slate-900/70 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[11px]">
+               <summary class="cursor-pointer text-slate-400 hover:text-slate-200 font-semibold select-none">
+                 👁️ View Existing Sheet Notes for ${escapeHtml(selectedDate)} (${item.existingNote.split(/\r?\n/).length} lines)
+               </summary>
+               <pre class="mt-1.5 pt-1.5 border-t border-slate-800 font-mono text-[10px] text-slate-400 whitespace-pre-wrap leading-relaxed">${escapeHtml(item.existingNote)}</pre>
+             </details>`
+          : "";
+
+      const rowStatusHtml = !item.tabKey
+        ? `<span class="text-[11px] text-amber-300">Choose a VA from the dropdown to map</span>`
+        : hasSheetRow
+        ? `<span class="text-[11px] text-emerald-400 font-mono">✓ Target: ${escapeHtml(targetTab.tabName)} Row #${resolvedRow.row._sheetRow} (${escapeHtml(selectedDate)})</span>`
+        : `<span class="text-[11px] text-rose-300 font-mono">⚠️ No Google Sheet row found for ${escapeHtml(selectedDate)} in ${escapeHtml(targetTab.tabName)}</span>`;
+
+      return `
+        <div class="bg-slate-950 border ${
+          item.allAlreadyInNotes
+            ? "border-slate-800/80 opacity-65"
+            : item.checked && hasSheetRow
+            ? "border-indigo-700/80"
+            : "border-slate-800"
+        } rounded-xl p-3.5 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+            <label class="inline-flex flex-wrap items-center gap-2 cursor-pointer">
+              <input type="checkbox"
+                     ${item.checked ? "checked" : ""}
+                     onchange="window.toggleCliqPreviewCheck(${idx}, this.checked)"
+                     class="w-4 h-4 accent-indigo-500 cursor-pointer" />
+              <span class="font-bold text-white text-xs">${escapeHtml(item.senderName)}</span>
+              ${matchBadgeHtml}
+              ${dedupeBadgeHtml}
+            </label>
+
+            <div class="flex items-center gap-2">
+              <span class="text-[10px] text-slate-400 uppercase font-bold">VA:</span>
+              <select onchange="window.changeCliqPreviewVa(${idx}, this.value)"
+                      class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none">
+                ${vaOptionsHtml}
+              </select>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            ${rowStatusHtml}
+            ${modeToggleHtml}
+          </div>
+
+          ${existingPreviewHtml}
+
+          <textarea rows="4"
+                    oninput="window.updateCliqPreviewText(${idx}, this.value)"
+                    class="w-full bg-slate-900 border border-slate-700/90 rounded-lg p-2.5 font-mono text-xs text-slate-100 leading-relaxed focus:border-indigo-500 focus:outline-none">${escapeHtml(item.verbatimText)}</textarea>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function applySelectedCliqReports() {
+  if (isApplyingCliqReports) return;
+
+  const selectedItems = cliqPreviewItems.filter(
+    (item) => item.checked && item.tabKey && String(item.verbatimText || "").trim()
+  );
+
+  if (!selectedItems.length) {
+    showWsToast("⚠️ No new mapped VA reports selected to append.");
+    return;
+  }
+
+  const selectedTabData = latestDashboardData.selectedTabData || {};
+
+  isApplyingCliqReports = true;
+  if (cliqApplySelectedBtn) {
+    cliqApplySelectedBtn.disabled = true;
+    cliqApplySelectedBtn.textContent = "⏳ Appending to Sheet & Dossiers...";
+  }
+
+  let appliedCount = 0;
+  let skippedExistingCount = 0;
+  let skippedMissingRow = 0;
+
+  try {
+    for (const item of selectedItems) {
+      const tabObj = selectedTabData[item.tabKey];
+      if (!tabObj) continue;
+
+      const resolvedRow = resolveSheetRowForSessionDate(tabObj, selectedDate);
+      const row = resolvedRow ? resolvedRow.row : null;
+      if (!row || !row._sheetRow) {
+        skippedMissingRow++;
+        continue;
+      }
+
+      const headers = tabObj.headers || [];
+      const cleanHeaders = tabObj.cleanHeaders || [];
+      const colIndices = tabObj.colIndices || [];
+      const notesIdx = headers.findIndex((h) => h.toLowerCase() === "notes");
+      const notesKey = notesIdx !== -1 ? cleanHeaders[notesIdx] : "";
+      const notesCol = notesIdx !== -1 ? colIndices[notesIdx] : 0;
+      const rawNotesHeader = notesIdx !== -1 ? headers[notesIdx] : "Notes";
+
+      if (!notesCol) {
+        skippedMissingRow++;
+        continue;
+      }
+
+      const override = getRowOverrideForSheetRow(item.tabKey, row._sheetRow);
+      const existingNote = String(
+        override && override.notes !== undefined
+          ? override.notes
+          : row[notesKey] !== undefined
+          ? row[notesKey]
+          : row[rawNotesHeader] !== undefined
+          ? row[rawNotesHeader]
+          : row[rawNotesHeader.toLowerCase()] || row["notes"] || ""
+      ).trim();
+
+      let finalPayloadText = String(item.verbatimText || "").trim();
+
+      // If in "delta" mode, run one final line-level deduplication pass against live Notes
+      if (item.mergeMode === "delta" && existingNote) {
+        const candidateSegments = finalPayloadText
+          .split(/\n\n---\n\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+        const refinedSegments = [];
+        candidateSegments.forEach((seg) => {
+          const tsMatch = seg.match(/^(\[\d{1,2}:\d{2}\s*(?:AM|PM)\]\s*)/i);
+          const timePrefix = tsMatch ? tsMatch[1] : "";
+          const deltaRes = extractDeltaFromMessageSegment(seg, timePrefix, existingNote);
+          if (deltaRes.status !== "duplicate" && deltaRes.deltaFormatted) {
+            refinedSegments.push(deltaRes.deltaFormatted);
+          }
+        });
+
+        if (!refinedSegments.length) {
+          skippedExistingCount++;
+          continue;
+        }
+        finalPayloadText = refinedSegments.join("\n\n---\n\n");
+      }
+
+      const formattedBlock = `📢 [Cliq Room Report]:\n${finalPayloadText}`;
+      const combinedNote = existingNote
+        ? `${existingNote}\n\n${formattedBlock}`
+        : formattedBlock;
+
+      if (notesKey) row[notesKey] = combinedNote;
+      row["Notes"] = combinedNote;
+      row["notes"] = combinedNote;
+
+      if (!latestDashboardData.siteData) latestDashboardData.siteData = {};
+      if (!latestDashboardData.siteData.rowOverrides) latestDashboardData.siteData.rowOverrides = {};
+      if (!latestDashboardData.siteData.rowOverrides[item.tabKey]) {
+        latestDashboardData.siteData.rowOverrides[item.tabKey] = {};
+      }
+      const overridePatch = {
+        ...(latestDashboardData.siteData.rowOverrides[item.tabKey][`row_${row._sheetRow}`] || {}),
+        notes: combinedNote,
+        updatedAt: Date.now()
+      };
+      latestDashboardData.siteData.rowOverrides[item.tabKey][`row_${row._sheetRow}`] = overridePatch;
+
+      const writeTasks = [
+        Promise.race([
+          updateSheetCell({
+            tabName: tabObj.tabName,
+            sheetRow: row._sheetRow,
+            colIndex: notesCol,
+            value: combinedNote
+          }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Sheet update timeout")), 10000))
+        ]),
+        updateSiteData(`rowOverrides/${item.tabKey}/row_${row._sheetRow}`, overridePatch)
+      ];
+
+      if (item.senderId && item.senderId !== "unknown") {
+        if (!latestDashboardData.siteData.vaProfiles) latestDashboardData.siteData.vaProfiles = {};
+        if (!latestDashboardData.siteData.vaProfiles[item.tabKey]) {
+          latestDashboardData.siteData.vaProfiles[item.tabKey] = {};
+        }
+        latestDashboardData.siteData.vaProfiles[item.tabKey].cliqUserId = item.senderId;
+        writeTasks.push(
+          updateSiteData(`vaProfiles/${item.tabKey}`, { cliqUserId: item.senderId })
+        );
+      }
+
+      await Promise.all(writeTasks);
+      appliedCount++;
+    }
+
+    window.closeCliqRoomModal();
+    renderSelectedDateView();
+
+    if (appliedCount > 0) {
+      const extras = [];
+      if (skippedExistingCount > 0) extras.push(`${skippedExistingCount} already in Notes`);
+      if (skippedMissingRow > 0) extras.push(`${skippedMissingRow} missing row`);
+      const suffix = extras.length ? ` (${extras.join(", ")})` : "";
+      showWsToast(`✓ Appended ${appliedCount} Cliq report(s) to Google Sheets & VA Dossiers!${suffix}`);
+    } else if (skippedExistingCount > 0) {
+      showWsToast(`✓ All ${skippedExistingCount} selected report(s) were already in Notes — nothing duplicated!`);
+    } else {
+      showWsToast("⚠️ No rows updated — verify the selected date has matching rows in each VA's Sheet tab.");
+    }
+  } catch (err) {
+    showWsToast(`⚠️ Error appending Cliq reports: ${err.message}`);
+  } finally {
+    isApplyingCliqReports = false;
+    if (cliqApplySelectedBtn) {
+      cliqApplySelectedBtn.disabled = false;
+      cliqApplySelectedBtn.textContent = "✅ Append Selected to Notes & Sheet";
+    }
+  }
+}
+
+if (hsPullCliqBtn) {
+  hsPullCliqBtn.addEventListener("click", () => {
+    const iso = parseFlexibleDateToIso(selectedDate);
+    const existing = buildCliqPreviewItemsFromInbox();
+    if (existing.length > 0 && iso) {
+      if (cliqModalDatePillEl) cliqModalDatePillEl.textContent = selectedDate;
+      if (cliqRoomModalEl) cliqRoomModalEl.classList.remove("hidden");
+      cliqPreviewItems = existing;
+      renderCliqPreviewList();
+    } else {
+      triggerCliqUserscriptPull();
+    }
+  });
+}
+if (cliqRefetchNowBtn) {
+  cliqRefetchNowBtn.addEventListener("click", () => triggerCliqUserscriptPull());
+}
+if (cliqModalCloseBtn) {
+  cliqModalCloseBtn.addEventListener("click", () => window.closeCliqRoomModal());
+}
+if (cliqModalCancelBtn) {
+  cliqModalCancelBtn.addEventListener("click", () => window.closeCliqRoomModal());
+}
+if (cliqApplySelectedBtn) {
+  cliqApplySelectedBtn.addEventListener("click", () => applySelectedCliqReports());
+}
 
 function isWsActivelyEditing() {
   if (isSavingWsLogs || savingInlineFlagKeys.size > 0) return true;
@@ -660,6 +1428,22 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
     }
   }
 
+  // Check if an on-demand Cliq userscript pull just completed for the selected date
+  const iso = parseFlexibleDateToIso(selectedDate);
+  const dayBucket = getDayCliqInboxBucket(iso);
+  const newFetchTs = Number((dayBucket._lastFetchMeta && dayBucket._lastFetchMeta.fetchedAt) || 0);
+  if (isWaitingForCliqPull && newFetchTs > lastObservedCliqFetchTs) {
+    isWaitingForCliqPull = false;
+    clearTimeout(window._cliqPullTimeout);
+    if (cliqModalStatusSubEl) {
+      cliqModalStatusSubEl.textContent =
+        "Primary Match: Sender User ID (uid) • Smart Delta Merge (Extracts missing lines when partial notes exist)";
+    }
+    cliqPreviewItems = buildCliqPreviewItemsFromInbox();
+    renderCliqPreviewList();
+  }
+
+  updateCliqRoomBadgeCount();
   populatePolicyDropdowns();
   updateSortHeaderIndicators();
   updateHsSortHeaderIndicators();
@@ -865,6 +1649,7 @@ dateSelectEl.addEventListener("change", () => {
   expandedRowKeys.clear();
   expandedAlignMemberKey = null;
   updateStepperControls();
+  updateCliqRoomBadgeCount();
   renderSelectedDateView();
 });
 
@@ -875,6 +1660,7 @@ prevDayBtn.addEventListener("click", () => {
     expandedRowKeys.clear();
     expandedAlignMemberKey = null;
     updateStepperControls();
+    updateCliqRoomBadgeCount();
     renderSelectedDateView();
   }
 });
@@ -886,6 +1672,7 @@ nextDayBtn.addEventListener("click", () => {
     expandedRowKeys.clear();
     expandedAlignMemberKey = null;
     updateStepperControls();
+    updateCliqRoomBadgeCount();
     renderSelectedDateView();
   }
 });
@@ -896,6 +1683,7 @@ latestDayBtn.addEventListener("click", () => {
   expandedRowKeys.clear();
   expandedAlignMemberKey = null;
   updateStepperControls();
+  updateCliqRoomBadgeCount();
   renderSelectedDateView();
 });
 
@@ -976,6 +1764,7 @@ function rebuildAvailableDatesAndRender(forceLatest = false) {
     dateSelectEl.innerHTML = `<option value="">No dates available</option>`;
     rangeBadgeEl.textContent = "Synced Range: —";
     updateStepperControls();
+    updateCliqRoomBadgeCount();
     renderSelectedDateView();
     return;
   }
@@ -997,6 +1786,7 @@ function rebuildAvailableDatesAndRender(forceLatest = false) {
     .join("");
 
   updateStepperControls();
+  updateCliqRoomBadgeCount();
   renderSelectedDateView();
 }
 
@@ -1075,9 +1865,6 @@ function parsePastedHubstaffText(rawText) {
   rebuildAvailableDatesAndRender(true);
 }
 
-/**
- * Extracts Start Time, End Time, and Shift Type (Full Time / Part Time) for a tab or member.
- */
 function getTimeOnlyScheduleFromTabObj(tabObj) {
   if (!tabObj) {
     return { shiftType: "", startTime: "", endTime: "", label: "—", startMinutes: 99999 };
@@ -1139,10 +1926,6 @@ function getMemberTimeOnlySchedule(memberName, resolvedTabObj = null) {
   return getTimeOnlyScheduleFromTabObj(resolved ? resolved.tabObj : null);
 }
 
-/**
- * Resolves the Overview VA summary record (`vas`) so hover tooltips can show
- * Coaching Focus, Activity (7d), and Avg Hrs.
- */
 function resolveOverviewVaForMember(memberName, tabKey = "", tabObj = null) {
   const vas = latestDashboardData.vas || {};
   const list = Object.values(vas).filter(Boolean);
@@ -1204,9 +1987,6 @@ function formatHoverCoachingFocus(rawFocus) {
   return `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/90 text-amber-300 border border-amber-800">${escapeHtml(text)}</span>`;
 }
 
-/**
- * Checks if a VA has an approved Time Off request covering the selected Session Date.
- */
 function findApprovedLeaveForMemberOnDate(memberName, fullName, tabName, sessionDateStr) {
   if (!timeOffData) return null;
   const targetIso = parseFlexibleDateToIso(sessionDateStr);
@@ -1236,12 +2016,6 @@ function findApprovedLeaveForMemberOnDate(memberName, fullName, tabName, session
   );
 }
 
-/**
- * Determines the presence status for a VA who has 0 Hubstaff sessions on selectedDate:
- * - "leave"    -> Approved Time Off covers selectedDate
- * - "upcoming" -> selectedDate is Today and current local time is before shift start
- * - "absent"   -> Shift start has passed (or past date) with no session & no leave
- */
 function evaluateMissingVaStatus(memberName, fullName, tabName, schedObj, sessionDateStr) {
   const leaveRec = findApprovedLeaveForMemberOnDate(memberName, fullName, tabName, sessionDateStr);
   if (leaveRec) {
@@ -1292,9 +2066,6 @@ function populateStartTimeFilterDropdown(enrichedRows) {
       .join("");
 }
 
-/**
- * Resolves full Sheet row, Flag column, and live Notes metadata for a VA on selectedDate.
- */
 function getMemberRowMetaForSelectedDate(tabKey, tabObj) {
   if (!tabObj || !selectedDate) {
     return { value: "", noteText: "", hasNote: false, editable: false, sheetRow: 0, flagCol: 0, flagKey: "", tabName: "" };
