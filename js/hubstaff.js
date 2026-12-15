@@ -54,9 +54,10 @@ let cliqPreviewItems = [];
 let isApplyingCliqReports = false;
 let isPullingCliqApi = false;
 
-// Serverless Hubstaff API Sync state
+// Serverless Hubstaff API Sync & Time Off Approval state
 let isSyncingHubstaffApi = false;
 let hasCheckedAutoHubstaffSync = false;
+let updatingTimeOffIds = new Set();
 const HUBSTAFF_AUTO_SYNC_STALE_MS = 10 * 60 * 1000;
 
 let timeOffData = null;
@@ -126,7 +127,7 @@ function showWsToast(msg) {
   toast.textContent = msg;
   toast.classList.remove("hidden");
   clearTimeout(toast._hideTimer);
-  toast._hideTimer = setTimeout(() => toast.classList.add("hidden"), 3500);
+  toast._hideTimer = setTimeout(() => toast.classList.add("hidden"), 4500);
 }
 
 window.autoResizeWsNote = (el) => {
@@ -136,7 +137,7 @@ window.autoResizeWsNote = (el) => {
 };
 
 // ============================================================================
-// SERVERLESS HUBSTAFF SYNC (/api/hubstaff — ZERO TAMPERMONKEY)
+// SERVERLESS HUBSTAFF SYNC & TIME OFF APPROVAL (/api/hubstaff)
 // ============================================================================
 async function syncHubstaffFromApi(manualTrigger = true) {
   if (isSyncingHubstaffApi) return;
@@ -163,8 +164,14 @@ async function syncHubstaffFromApi(manualTrigger = true) {
     }
 
     if (manualTrigger) {
+      const toInfo = data.timeOff || {};
+      const toSuffix = toInfo.warning
+        ? ` • Time Off warning: ${toInfo.warning}`
+        : typeof toInfo.submitted === "number"
+        ? ` • ${toInfo.submitted} pending & ${toInfo.approved} approved time off`
+        : "";
       showWsToast(
-        `✓ Synced ${data.sessionRowCount || 0} Hubstaff session rows (${data.dateRangeLabel || "Last 7 Days"})!`
+        `✓ Synced ${data.sessionRowCount || 0} Hubstaff session rows (${data.dateRangeLabel || "Last 7 Days"})${toSuffix}!`
       );
     }
   } catch (err) {
@@ -182,6 +189,54 @@ async function syncHubstaffFromApi(manualTrigger = true) {
     }
   }
 }
+
+window.handleTimeOffAction = async (requestId, newStatus, memberName = "") => {
+  const cleanId = String(requestId || "").trim();
+  const targetStatus = String(newStatus || "").trim().toLowerCase();
+  if (!cleanId || !["approved", "denied", "canceled"].includes(targetStatus)) return;
+  if (updatingTimeOffIds.has(cleanId)) return;
+
+  const actionLabel =
+    targetStatus === "approved"
+      ? "Approve"
+      : targetStatus === "denied"
+      ? "Deny"
+      : "Cancel";
+  const who = memberName ? ` for ${memberName}` : "";
+  if (!window.confirm(`${actionLabel} this Hubstaff time-off request${who}?`)) {
+    return;
+  }
+
+  updatingTimeOffIds.add(cleanId);
+  renderTimeOffTable();
+  showWsToast(`⏳ Sending ${actionLabel} request to Hubstaff...`);
+
+  try {
+    const resp = await fetch("/api/hubstaff", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "update_time_off",
+        requestId: cleanId,
+        status: targetStatus
+      })
+    });
+
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `Hubstaff API returned HTTP ${resp.status}`);
+    }
+
+    showWsToast(
+      `✓ Time-off request${who} ${targetStatus} in Hubstaff & synced to dashboard!`
+    );
+  } catch (err) {
+    showWsToast(`⚠️ Could not ${targetStatus} request: ${err.message}`);
+  } finally {
+    updatingTimeOffIds.delete(cleanId);
+    renderTimeOffTable();
+  }
+};
 
 // ============================================================================
 // RUNNING MON–FRI WEEK HOURS CALCULATOR (ANCHORED TO SELECTED SESSION DATE)
@@ -407,7 +462,6 @@ function resolveTabEntryByCliqSender(senderId, senderName) {
   const siteProfiles = (latestDashboardData.siteData && latestDashboardData.siteData.vaProfiles) || {};
   const cleanUid = String(senderId || "").split("_")[0].trim();
 
-  // 1. PRIMARY MATCH: Sender User ID (uid -> cliqUserId)
   if (cleanUid && cleanUid !== "unknown") {
     const matchedTabKey = Object.keys(selectedTabData).find((k) => {
       const p = siteProfiles[k] || {};
@@ -423,7 +477,6 @@ function resolveTabEntryByCliqSender(senderId, senderName) {
     }
   }
 
-  // 2. SECONDARY FALLBACK: Sender Display Name
   if (senderName) {
     const byName = resolveTabEntryForMember(senderName);
     if (byName && byName.tabObj) {
@@ -1469,7 +1522,7 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
     if (!isUsingManualPaste) {
       statusEl.textContent = "⏳ No Hubstaff data cached yet — click 🔄 Sync Hubstaff above.";
       document.getElementById("hs-tbody").innerHTML =
-        `<tr><td colspan="9" class="p-6 text-center text-slate-400">Click <strong>🔄 Sync Hubstaff</strong> above to pull 7-day work sessions directly from Hubstaff API.</td></tr>`;
+        `<tr><td colspan="9" class="p-6 text-center text-slate-400">Click <strong>🔄 Sync Hubstaff</strong> above to pull 7-day work sessions &amp; time off directly from Hubstaff API.</td></tr>`;
     }
     if (!hasCheckedAutoHubstaffSync) {
       hasCheckedAutoHubstaffSync = true;
@@ -1488,9 +1541,8 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
           })
         : "Connected";
       const filterSuffix = liveData.filterName ? ` • ${liveData.filterName}` : "";
-      statusEl.textContent = `✓ Cloud Sync (${syncedTime}${filterSuffix}) • Click 🔄 Sync Hubstaff anytime for latest sessions`;
+      statusEl.textContent = `✓ Cloud Sync (${syncedTime}${filterSuffix}) • Click 🔄 Sync Hubstaff anytime for latest sessions & time off`;
 
-      // Automatically refresh in the background if cached Hubstaff data is >10 minutes old
       if (!hasCheckedAutoHubstaffSync) {
         hasCheckedAutoHubstaffSync = true;
         if (!syncedMs || Date.now() - syncedMs > HUBSTAFF_AUTO_SYNC_STALE_MS) {
@@ -1637,15 +1689,53 @@ function updateTimeOffBadgeAndRender() {
   }
 }
 
-function getTimeOffStatusBadge(status) {
-  const s = String(status || "").trim().toLowerCase();
+function getTimeOffStatusBadge(r) {
+  const s = String((r && r.status) || "").trim().toLowerCase();
+  const reqId = String((r && r.id) || "").trim();
+  const safeId = reqId.replace(/'/g, "\\'");
+  const safeMember = String((r && r.member) || "").replace(/'/g, "\\'");
+  const isBusy = updatingTimeOffIds.has(reqId);
+
+  if (isBusy) {
+    return `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-amber-300 border border-amber-700/70 animate-pulse">⏳ Updating...</span>`;
+  }
+
   if (s === "approved") {
-    return `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700">Approved</span>`;
+    return `
+      <div class="inline-flex items-center justify-center gap-1.5">
+        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700">Approved</span>
+        <button type="button"
+                onclick="window.handleTimeOffAction('${safeId}', 'canceled', '${safeMember}')"
+                title="Cancel / Revoke approved leave in Hubstaff"
+                class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-900 hover:bg-rose-950 text-slate-300 hover:text-rose-200 border border-slate-700 hover:border-rose-700 transition cursor-pointer">
+          Cancel
+        </button>
+      </div>
+    `;
   }
   if (s === "denied") {
     return `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-950 text-rose-300 border border-rose-700">Denied</span>`;
   }
-  return `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-950 text-amber-300 border border-amber-700">Submitted</span>`;
+  if (s === "canceled") {
+    return `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300 border border-slate-600">Canceled</span>`;
+  }
+
+  return `
+    <div class="inline-flex items-center justify-center gap-1.5">
+      <button type="button"
+              onclick="window.handleTimeOffAction('${safeId}', 'approved', '${safeMember}')"
+              title="Approve in Hubstaff"
+              class="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500/80 shadow-sm transition cursor-pointer">
+        ✓ Approve
+      </button>
+      <button type="button"
+              onclick="window.handleTimeOffAction('${safeId}', 'denied', '${safeMember}')"
+              title="Deny in Hubstaff"
+              class="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-rose-900/90 hover:bg-rose-800 text-rose-100 border border-rose-700 shadow-sm transition cursor-pointer">
+        ✕ Deny
+      </button>
+    </div>
+  `;
 }
 
 function renderTimeOffRowHtml(r) {
@@ -1659,7 +1749,7 @@ function renderTimeOffRowHtml(r) {
       <td class="px-3 py-2.5 font-mono text-slate-200 whitespace-nowrap" title="${escapeHtml(r.startTooltip || "")}">${escapeHtml(r.startLabel)}</td>
       <td class="px-3 py-2.5 font-mono text-slate-200 whitespace-nowrap" title="${escapeHtml(r.endTooltip || "")}">${escapeHtml(r.endLabel)}</td>
       <td class="px-3 py-2.5 text-center font-mono font-bold text-teal-300 whitespace-nowrap">${escapeHtml(r.hours)}</td>
-      <td class="px-3 py-2.5 text-center whitespace-nowrap">${getTimeOffStatusBadge(r.status)}</td>
+      <td class="px-3 py-2.5 text-center whitespace-nowrap">${getTimeOffStatusBadge(r)}</td>
       <td class="px-3 py-2.5 font-mono text-slate-400 whitespace-nowrap">${escapeHtml(r.requestedOn)}</td>
     </tr>`;
 }
@@ -2085,13 +2175,22 @@ function findApprovedLeaveForMemberOnDate(memberName, fullName, tabName, session
   );
 }
 
-function evaluateMissingVaStatus(memberName, fullName, tabName, schedObj, sessionDateStr) {
+function evaluateMissingVaStatus(memberName, fullName, tabName, schedObj, sessionDateStr, sheetFlag = "") {
   const leaveRec = findApprovedLeaveForMemberOnDate(memberName, fullName, tabName, sessionDateStr);
   if (leaveRec) {
     return {
       statusType: "leave",
       policy: leaveRec.policy || "Approved Leave",
       reason: leaveRec.reason || ""
+    };
+  }
+
+  const upperFlag = String(sheetFlag || "").trim().toUpperCase();
+  if (upperFlag === "RL" || upperFlag === "EL") {
+    return {
+      statusType: "leave",
+      policy: upperFlag === "RL" ? "Requested Leave (Sheet RL)" : "Emergency Leave (Sheet EL)",
+      reason: ""
     };
   }
 
@@ -2974,15 +3073,16 @@ function renderSelectedDateView() {
       if (isHidden) activeHiddenCount++;
 
       const schedObj = getTimeOnlyScheduleFromTabObj(tabObj);
+      const rowMeta = getMemberRowMetaForSelectedDate(tabKey, tabObj);
       const statusEval = evaluateMissingVaStatus(
         displayName,
         tabObj.fullName,
         tabObj.tabName,
         schedObj,
-        selectedDate
+        selectedDate,
+        rowMeta.value
       );
       const overviewVa = resolveOverviewVaForMember(displayName, tabKey, tabObj);
-      const rowMeta = getMemberRowMetaForSelectedDate(tabKey, tabObj);
       const weekHours = computeMemberWeekRunningHours(displayName, tabKey, tabObj);
 
       missingEnriched.push({

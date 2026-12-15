@@ -86,7 +86,6 @@ async function getHubstaffAccessToken(env) {
   } catch (_) {}
 
   const envRefreshToken = String(env.HUBSTAFF_REFRESH_TOKEN || "").trim();
-  // Use rotated refresh_token from cache only if it came from the same initial env token
   const activeRefreshToken =
     cached && cached.seedToken === envRefreshToken && cached.refresh_token
       ? String(cached.refresh_token).trim()
@@ -140,17 +139,21 @@ async function getHubstaffAccessToken(env) {
   return memAccessToken;
 }
 
-async function fetchHubstaffJson(accessToken, pathWithQuery) {
+async function fetchHubstaffJson(accessToken, pathWithQuery, options = {}) {
   const url = pathWithQuery.startsWith("http")
     ? pathWithQuery
     : `https://api.hubstaff.com${pathWithQuery}`;
 
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: "application/json",
+    ...(options.headers || {})
+  };
+
   const resp = await fetch(url, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/json"
-    }
+    method: options.method || "GET",
+    headers,
+    body: options.body || undefined
   });
 
   const payload = await resp.json().catch(() => ({}));
@@ -160,10 +163,6 @@ async function fetchHubstaffJson(accessToken, pathWithQuery) {
   return payload;
 }
 
-/**
- * Fetches team member user IDs if team endpoint is accessible, otherwise returns null
- * (Activities endpoint already filters to projects/users accessible by the PAT user).
- */
 async function getTeamUserIdSet(accessToken) {
   try {
     const data = await fetchHubstaffJson(
@@ -239,7 +238,6 @@ async function sync7DayWorkSessions(accessToken) {
     pageStartId = nextId;
   }
 
-  // Sort chronologically so consecutive 10-minute slots merge cleanly into continuous sessions
   allActivities.sort((a, b) => new Date(a.starts_at).getTime() - new Date(b.starts_at).getTime());
 
   const groupedByMemberDay = new Map();
@@ -312,7 +310,6 @@ async function sync7DayWorkSessions(accessToken) {
   }
 
   const rows = Array.from(groupedByMemberDay.values()).map((r) => {
-    // Merge adjacent slots on the same project/task within 15 minutes into clean session blocks
     const mergedSessions = [];
     for (const slot of r.rawSlots) {
       const prev = mergedSessions[mergedSessions.length - 1];
@@ -382,65 +379,86 @@ async function sync7DayWorkSessions(accessToken) {
 }
 
 /**
- * Pulls Submitted & Approved Time Off Requests from Hubstaff API (best-effort if scope permits)
+ * Helper to fetch all pages of Time Off Requests for a specific status ("submitted" | "approved" | "denied")
+ */
+async function fetchTimeOffByStatus(accessToken, statusFilter, maxPages = 10) {
+  const usersById = new Map();
+  const policiesById = new Map();
+  const items = [];
+
+  let pageStartId = null;
+  for (let page = 0; page < maxPages; page++) {
+    const url = new URL(`https://api.hubstaff.com/v2/organizations/${ORG_ID}/time_off_requests`);
+    if (statusFilter) {
+      url.searchParams.set("status", statusFilter);
+    }
+    url.searchParams.set("include", "users,time_off_policies");
+    url.searchParams.set("page_limit", "200");
+    if (pageStartId) {
+      url.searchParams.set("page_start_id", String(pageStartId));
+    }
+
+    const payload = await fetchHubstaffJson(accessToken, url.toString());
+
+    (payload.users || []).forEach((u) => {
+      usersById.set(Number(u.id), String(u.name || `User ${u.id}`).trim());
+    });
+    (payload.time_off_policies || []).forEach((p) => {
+      policiesById.set(Number(p.id), String(p.name || "Time Off").trim());
+    });
+
+    const batch = Array.isArray(payload.time_off_requests) ? payload.time_off_requests : [];
+    batch.forEach((req) => {
+      const statusRaw = String(req.status || statusFilter || "submitted").toLowerCase();
+      const statusTitle = statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1);
+      const startInfo = toManilaParts(req.starts_at || req.start_date);
+      const endInfo = toManilaParts(req.stops_at || req.end_date || req.starts_at);
+      const createdInfo = toManilaParts(req.created_at);
+
+      items.push({
+        id: String(req.id),
+        member: usersById.get(Number(req.user_id)) || `User ${req.user_id}`,
+        policy: policiesById.get(Number(req.time_off_policy_id)) || "Time Off",
+        reason: String(req.reason || "").trim(),
+        startLabel: startInfo.dateLabel,
+        startIso: startInfo.dateIso,
+        startTooltip: req.starts_at || startInfo.dateIso,
+        endLabel: endInfo.dateLabel,
+        endIso: endInfo.dateIso,
+        endTooltip: req.stops_at || endInfo.dateIso,
+        hours: req.hours ? `${req.hours}:00:00` : "8:00:00",
+        status: statusTitle,
+        requestedOn: createdInfo.dateLabel
+      });
+    });
+
+    const nextId = payload.pagination && payload.pagination.next_page_start_id;
+    if (!nextId || !batch.length) break;
+    pageStartId = nextId;
+  }
+
+  return items;
+}
+
+/**
+ * Pulls Submitted & Approved Time Off Requests from Hubstaff API explicitly by status
+ * so Approved requests are never crowded out by Submitted/older records.
  */
 async function syncTimeOffRequests(accessToken) {
-  const now = new Date();
-  const firstOfThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  const startFilter = `${firstOfThisMonth.getFullYear()}-${String(firstOfThisMonth.getMonth() + 1).padStart(2, "0")}-01`;
+  const todayIso = toManilaParts(Date.now()).dateIso;
+  const firstOfThisMonthIso = `${todayIso.slice(0, 7)}-01`;
 
-  const url = new URL(`https://api.hubstaff.com/v2/organizations/${ORG_ID}/time_off_requests`);
-  url.searchParams.set("start_date", startFilter);
-  url.searchParams.set("include", "users,time_off_policies");
-  url.searchParams.set("page_limit", "200");
+  const [submittedRaw, approvedRaw] = await Promise.all([
+    fetchTimeOffByStatus(accessToken, "submitted", 5),
+    fetchTimeOffByStatus(accessToken, "approved", 15)
+  ]);
 
-  const payload = await fetchHubstaffJson(accessToken, url.toString());
-
-  const usersById = new Map();
-  (payload.users || []).forEach((u) => {
-    usersById.set(Number(u.id), String(u.name || `User ${u.id}`).trim());
-  });
-
-  const policiesById = new Map();
-  (payload.time_off_policies || []).forEach((p) => {
-    policiesById.set(Number(p.id), String(p.name || "Time Off").trim());
-  });
-
-  const rawReqs = Array.isArray(payload.time_off_requests) ? payload.time_off_requests : [];
-  const submitted = [];
-  const approved = [];
-  let deniedCount = 0;
-
-  rawReqs.forEach((req) => {
-    const statusRaw = String(req.status || "submitted").toLowerCase();
-    const statusTitle = statusRaw.charAt(0).toUpperCase() + statusRaw.slice(1);
-    const startInfo = toManilaParts(req.starts_at || req.start_date);
-    const endInfo = toManilaParts(req.stops_at || req.end_date || req.starts_at);
-    const createdInfo = toManilaParts(req.created_at);
-
-    const item = {
-      id: String(req.id),
-      member: usersById.get(Number(req.user_id)) || `User ${req.user_id}`,
-      policy: policiesById.get(Number(req.time_off_policy_id)) || "Time Off",
-      reason: String(req.reason || "").trim(),
-      startLabel: startInfo.dateLabel,
-      startIso: startInfo.dateIso,
-      startTooltip: req.starts_at || startInfo.dateIso,
-      endLabel: endInfo.dateLabel,
-      endIso: endInfo.dateIso,
-      endTooltip: req.stops_at || endInfo.dateIso,
-      hours: req.hours ? `${req.hours}:00:00` : "8:00:00",
-      status: statusTitle,
-      requestedOn: createdInfo.dateLabel
-    };
-
-    if (statusRaw === "submitted" || statusRaw === "pending") {
-      submitted.push(item);
-    } else if (statusRaw === "approved") {
-      approved.push(item);
-    } else if (statusRaw === "denied") {
-      deniedCount++;
-    }
+  // Keep all submitted requests, and keep current-month or upcoming approved requests (matching Tampermonkey logic)
+  const submitted = submittedRaw;
+  const approved = approvedRaw.filter((req) => {
+    const endOrStart = req.endIso || req.startIso;
+    if (!endOrStart) return true;
+    return endOrStart >= firstOfThisMonthIso;
   });
 
   const timeOffPayload = {
@@ -448,9 +466,9 @@ async function syncTimeOffRequests(accessToken) {
     syncedAt: new Date().toISOString(),
     tabCounts: {
       submitted: submitted.length,
-      approved: approved.length,
-      denied: deniedCount,
-      all: rawReqs.length,
+      approved: approvedRaw.length,
+      denied: 0,
+      all: submitted.length + approved.length,
       activeTab: "Submitted & Approved"
     },
     activeTab: "Submitted & Approved",
@@ -467,6 +485,42 @@ async function syncTimeOffRequests(accessToken) {
   return timeOffPayload;
 }
 
+/**
+ * Approves, denies, or cancels a Time Off Request directly in Hubstaff (requires hubstaff:write scope + approver role)
+ */
+async function updateTimeOffRequestStatus(accessToken, requestId, newStatus) {
+  const cleanId = String(requestId || "").trim();
+  const normalizedStatus = String(newStatus || "").trim().toLowerCase();
+
+  if (!cleanId || !["approved", "denied", "canceled"].includes(normalizedStatus)) {
+    throw new Error("Provide a valid requestId and status ('approved', 'denied', or 'canceled').");
+  }
+
+  const updateRes = await fetchHubstaffJson(
+    accessToken,
+    `/v2/time_off_requests/${encodeURIComponent(cleanId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: normalizedStatus })
+    }
+  );
+
+  // Immediately re-sync Time Off requests in Firebase so the dashboard reflects the new state
+  const toPayload = await syncTimeOffRequests(accessToken);
+
+  return {
+    ok: true,
+    requestId: cleanId,
+    status: normalizedStatus,
+    hubstaffResponse: updateRes,
+    timeOff: {
+      submitted: toPayload.requests.length,
+      approved: toPayload.approvedRequests.length
+    }
+  };
+}
+
 async function runFullHubstaffSync(env) {
   const accessToken = await getHubstaffAccessToken(env);
   const sessionsPayload = await sync7DayWorkSessions(accessToken);
@@ -479,7 +533,6 @@ async function runFullHubstaffSync(env) {
       approved: toPayload.approvedRequests.length
     };
   } catch (toErr) {
-    // Non-fatal if non-admin role cannot query org-wide time_off_requests
     timeOffSummary = { warning: toErr.message };
   }
 
@@ -509,6 +562,21 @@ export async function onRequestGet(context) {
 
 export async function onRequestPost(context) {
   try {
+    const body = await context.request.json().catch(() => ({}));
+
+    if (body && body.action === "update_time_off") {
+      const accessToken = await getHubstaffAccessToken(context.env);
+      const res = await updateTimeOffRequestStatus(
+        accessToken,
+        body.requestId,
+        body.status
+      );
+      return new Response(JSON.stringify(res), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
     const result = await runFullHubstaffSync(context.env);
     return new Response(JSON.stringify(result), {
       status: 200,
