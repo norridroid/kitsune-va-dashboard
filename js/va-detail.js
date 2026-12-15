@@ -16,6 +16,8 @@ let hubstaffLiveRows = [];
 let siteProfiles = {};
 let siteAmComms = {};
 let siteRowOverrides = {};
+let siteDmAutoCheckCfg = {};
+let hasTriggeredAutoDailyDmCheck = false;
 
 // Default view is minimized, with button to expand/collapse
 let isDossierExpanded = false;
@@ -175,6 +177,10 @@ subscribeCached("kitsuneDashboard", "kitsune_full_detail_cache", (data) => {
   siteProfiles = siteData.vaProfiles || {};
   siteAmComms = siteData.amComms || {};
   siteRowOverrides = siteData.rowOverrides || {};
+  siteDmAutoCheckCfg = siteData.cliqDmAutoCheck || {};
+
+  syncDmAutoDailyToggleUI();
+  maybeTriggerAutoDailyYesterdayDmCheck();
 
   resolveRequestedKey();
 
@@ -1664,3 +1670,1043 @@ window.toggleAmCommsRow = (amKey) => {
   expandedAmRows[amKey] = !expandedAmRows[amKey];
   withFocusPreserved(() => renderActiveTab());
 };
+
+// ============================================================================
+// SERVERLESS CLIQ 1:1 DM BATCH SUMMARIZER (BACKGROUND MODE + READY PROMPT)
+// ============================================================================
+const DM_MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+];
+const DM_SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DM_MONTH_MAP = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
+};
+
+let dmRoster = [];
+let dmIsRunning = false;
+let dmCancelRequested = false;
+let dmPreviewItems = [];
+let dmPreviewPage = 1;
+let dmPreviewShowAll = false;
+const DM_PAGE_SIZE = 10;
+
+function syncDmAutoDailyToggleUI() {
+  const toggleEl = document.getElementById("dm-auto-daily-toggle");
+  const statusEl = document.getElementById("dm-auto-daily-status");
+  const enabled = siteDmAutoCheckCfg && siteDmAutoCheckCfg.enabled === true;
+
+  if (toggleEl) toggleEl.checked = enabled;
+  if (statusEl) {
+    if (enabled) {
+      const lastIso = siteDmAutoCheckCfg.lastCheckedDateIso || "";
+      statusEl.textContent = lastIso ? `Active • Last checked: ${lastIso}` : "Active • Armed for daily check";
+      statusEl.className = "text-[10px] font-mono text-emerald-300";
+    } else {
+      statusEl.textContent = "Off";
+      statusEl.className = "text-[10px] font-mono text-slate-400";
+    }
+  }
+}
+
+function setDmDatePreset(preset) {
+  const fromEl = document.getElementById("dm-from-date");
+  const toEl = document.getElementById("dm-to-date");
+  if (!fromEl || !toEl) return;
+
+  const today = new Date();
+  const yest = new Date();
+  yest.setDate(today.getDate() - 1);
+  const yestIso = toLocalIsoDate(yest);
+
+  if (preset === "yesterday") {
+    fromEl.value = yestIso;
+    toEl.value = yestIso;
+    return;
+  }
+
+  const days = Number(preset) || 3;
+  const start = new Date();
+  start.setDate(yest.getDate() - (days - 1));
+  fromEl.value = toLocalIsoDate(start);
+  toEl.value = yestIso;
+}
+
+function updateDmTriggerButtonUI(stateText = "", isReady = false) {
+  const btn = document.getElementById("open-cliq-dm-batch-btn");
+  if (!btn) return;
+
+  if (isReady && dmPreviewItems.length > 0) {
+    btn.className =
+      "px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-lg ring-2 ring-emerald-400/60 flex items-center gap-1.5 cursor-pointer animate-pulse";
+    btn.innerHTML = `<span>✅ Review Ready DMs (${dmPreviewItems.length})</span>`;
+  } else if (dmIsRunning) {
+    btn.className =
+      "px-3.5 py-1.5 rounded-lg bg-indigo-900 border border-indigo-500 text-indigo-200 text-xs font-bold shadow flex items-center gap-1.5 cursor-pointer";
+    btn.innerHTML = `<span>⏳ ${escapeHtml(stateText || "Syncing DMs...")}</span>`;
+  } else {
+    btn.className =
+      "px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow flex items-center gap-1.5 cursor-pointer transition";
+    btn.innerHTML = `<span>💬 Sync Cliq 1:1 DMs</span>`;
+  }
+}
+
+function showDmReadyBanner(count) {
+  let banner = document.getElementById("dm-ready-prompt-banner");
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.id = "dm-ready-prompt-banner";
+    banner.className =
+      "fixed bottom-5 right-5 z-[85] bg-slate-900 border-2 border-emerald-500 text-slate-100 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-3 text-xs max-w-md";
+    document.body.appendChild(banner);
+  }
+
+  banner.innerHTML = `
+    <div class="flex-1">
+      <div class="font-bold text-emerald-300">✅ Cliq 1:1 DM Summaries Ready!</div>
+      <div class="text-[11px] text-slate-300 mt-0.5">${count} update(s) prepared and waiting for your review.</div>
+    </div>
+    <button type="button" id="dm-banner-review-btn"
+            class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer shrink-0">
+      Review Now
+    </button>
+    <button type="button" id="dm-banner-dismiss-btn"
+            class="text-slate-400 hover:text-white px-1 cursor-pointer">
+      ✕
+    </button>
+  `;
+  banner.classList.remove("hidden");
+
+  document.getElementById("dm-banner-review-btn")?.addEventListener("click", () => {
+    banner.classList.add("hidden");
+    dmPreviewPage = 1;
+    dmPreviewShowAll = false;
+    renderDmPreviewPage();
+    showDmModalStep("preview");
+    document.getElementById("cliq-dm-modal")?.classList.remove("hidden");
+  });
+
+  document.getElementById("dm-banner-dismiss-btn")?.addEventListener("click", () => {
+    banner.classList.add("hidden");
+  });
+}
+
+function formatDmLongDate(iso) {
+  const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return iso;
+  return `${parseInt(m[3], 10)} ${DM_MONTH_NAMES[parseInt(m[2], 10) - 1] || m[2]} ${m[1]}`;
+}
+
+function formatDmShortDate(iso) {
+  const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return iso;
+  return `${parseInt(m[3], 10)} ${DM_SHORT_MONTHS[parseInt(m[2], 10) - 1] || m[2]} ${m[1]}`;
+}
+
+function parseDmFlexibleDateIso(rawStr) {
+  const s = String(rawStr || "").replace(/[*_`#]/g, "").trim();
+  if (!s) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+
+  const noWeekday = s.replace(/^[A-Za-z]+,\s*/, "").trim();
+  const dmy = noWeekday.match(/^(\d{1,2})\s+([A-Za-z]+)(?:,?\s*(\d{2,4}))?$/);
+  if (dmy) {
+    const day = parseInt(dmy[1], 10);
+    const mon = DM_MONTH_MAP[dmy[2].toLowerCase()];
+    let yr = dmy[3] ? parseInt(dmy[3], 10) : new Date().getFullYear();
+    if (yr < 100) yr += 2000;
+    if (mon && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+
+  const mdy = noWeekday.match(/^([A-Za-z]+)\s+(\d{1,2})(?:,?\s*(\d{2,4}))?$/);
+  if (mdy) {
+    const mon = DM_MONTH_MAP[mdy[1].toLowerCase()];
+    const day = parseInt(mdy[2], 10);
+    let yr = mdy[3] ? parseInt(mdy[3], 10) : new Date().getFullYear();
+    if (yr < 100) yr += 2000;
+    if (mon && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+
+  return parseRowDateToIso(noWeekday);
+}
+
+function extractChidFromVaProfile(profile) {
+  const raw = String((profile && profile.cliqUrl) || "").trim();
+  if (!raw) return "";
+  const m = raw.match(/\/chats\/([A-Za-z0-9_-]+)/);
+  if (m) return m[1];
+  if (/^\d{10,}$/.test(raw)) return raw;
+  return "";
+}
+
+function formatDmPronounSpec(gender) {
+  const g = String(gender || "").trim().toLowerCase();
+  if (g === "female") return "Female (use she/her pronouns)";
+  if (g === "male") return "Male (use he/him pronouns)";
+  if (g === "neutral") return "Neutral (use they/them pronouns)";
+  return "Unspecified (use the VA's name naturally)";
+}
+
+function buildDmRoster() {
+  const list = [];
+  Object.entries(selectedTabData).forEach(([tabKey, tabObj]) => {
+    if (!tabObj) return;
+    const profile = siteProfiles[tabKey] || {};
+    if (profile.active === false) return;
+
+    const headers = tabObj.headers || [];
+    const cleanHeaders = tabObj.cleanHeaders || [];
+    const colIndices = tabObj.colIndices || [];
+    const dateIdx = headers.findIndex((h, idx) => idx === 0 || /week|date/i.test(h));
+    const dateKey = dateIdx !== -1 ? cleanHeaders[dateIdx] : cleanHeaders[0] || "Date";
+    const notesIdx = headers.findIndex((h) => h.toLowerCase() === "notes");
+    const notesKey = notesIdx !== -1 ? cleanHeaders[notesIdx] : "Notes";
+    const notesCol = notesIdx !== -1 ? colIndices[notesIdx] : 0;
+
+    list.push({
+      tabKey,
+      tabName: tabObj.tabName || tabKey,
+      fullName: resolveFullVaName(tabObj),
+      gender: String(profile.gender || "").trim(),
+      chid: extractChidFromVaProfile(profile),
+      notesKey,
+      notesCol,
+      dateKey,
+      rows: Array.isArray(tabObj.rows) ? tabObj.rows : []
+    });
+  });
+  list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+  dmRoster = list;
+  return list;
+}
+
+function renderDmChecklist() {
+  const container = document.getElementById("dm-va-checklist");
+  if (!container) return;
+  buildDmRoster();
+
+  if (!dmRoster.length) {
+    container.innerHTML = `<p class="text-slate-400 col-span-full text-center py-4">No active VA tabs loaded.</p>`;
+    return;
+  }
+
+  container.innerHTML = dmRoster
+    .map((va, idx) => {
+      const hasChat = Boolean(va.chid);
+      return `
+        <label class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 ${
+          hasChat ? "cursor-pointer hover:border-indigo-700" : "opacity-55 cursor-not-allowed"
+        }">
+          <span class="flex items-center gap-2 truncate">
+            <input type="checkbox" class="dm-va-cb accent-indigo-500" data-idx="${idx}" ${hasChat ? "checked" : "disabled"} />
+            <span class="font-semibold text-slate-100 truncate">${escapeHtml(va.fullName)}</span>
+          </span>
+          <span class="text-[9px] px-1.5 py-0.5 rounded-full font-mono ${
+            hasChat
+              ? "bg-emerald-950 text-emerald-300 border border-emerald-800"
+              : "bg-rose-950 text-rose-300 border border-rose-800"
+          }">
+            ${hasChat ? "Linked" : "No DM"}
+          </span>
+        </label>
+      `;
+    })
+    .join("");
+}
+
+async function autoLinkCliqDmsFromApi() {
+  const statusBox = document.getElementById("dm-status-box");
+  if (statusBox) statusBox.textContent = "⏳ Querying Zoho Cliq 1:1 chats to auto-link missing VAs...";
+
+  const resp = await fetch("/api/cliq?action=list_dm_chats");
+  const data = await resp.json();
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`);
+  }
+
+  const chats = Array.isArray(data.chats) ? data.chats : [];
+  const chatMap = new Map();
+  chats.forEach((c) => {
+    const cleanName = String(c.name || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (cleanName && c.chid) chatMap.set(cleanName, c.chid);
+  });
+
+  buildDmRoster();
+  let newlyLinked = 0;
+
+  for (const va of dmRoster) {
+    if (va.chid) continue;
+    const cleanFull = va.fullName.toLowerCase().replace(/\s+/g, " ");
+    const cleanTab = va.tabName.toLowerCase().replace(/\s+/g, " ");
+    let matchedChid = chatMap.get(cleanFull) || chatMap.get(cleanTab) || "";
+
+    if (!matchedChid) {
+      const firstTwo = cleanFull.split(" ").slice(0, 2).join(" ");
+      for (const [cName, chid] of chatMap.entries()) {
+        if (firstTwo && (cName === firstTwo || cName.startsWith(firstTwo + " "))) {
+          matchedChid = chid;
+          break;
+        }
+      }
+    }
+
+    if (matchedChid) {
+      const url = `https://cliq.zoho.com/company/851333875/chats/${matchedChid}`;
+      if (!siteProfiles[va.tabKey]) siteProfiles[va.tabKey] = {};
+      siteProfiles[va.tabKey].cliqUrl = url;
+      await updateSiteData(`vaProfiles/${va.tabKey}`, { cliqUrl: url });
+      newlyLinked++;
+    }
+  }
+
+  renderDmChecklist();
+  if (statusBox) {
+    const linkedCount = dmRoster.filter((v) => v.chid).length;
+    statusBox.textContent = `✓ ${linkedCount}/${dmRoster.length} active VAs linked (${newlyLinked} newly matched from Cliq).`;
+  }
+}
+
+function buildDmBatchTranscript(entries, batchNum, totalBatches) {
+  const header = [
+    `KITSUNE VA CLIQ CONVERSATION TRANSCRIPT — BATCH ${batchNum} OF ${totalBatches}`,
+    `Generated: ${new Date().toLocaleString()}`,
+    `====================================================================`,
+    ``
+  ].join("\n");
+
+  const body = entries
+    .map(({ va, eligibleDatesObj }) => {
+      const activeIsos = Object.keys(eligibleDatesObj).sort();
+      const pronounSpec = formatDmPronounSpec(va.gender);
+      const sections = activeIsos
+        .map((iso) => `--- ${formatDmLongDate(iso)} ---\n${eligibleDatesObj[iso].join("\n")}`)
+        .join("\n\n");
+      return `### VA_ID: ${va.tabKey} | NAME: ${va.fullName} | GENDER/PRONOUNS: ${pronounSpec}\n${sections}`;
+    })
+    .join("\n\n====================================================================\n\n");
+
+  return header + body;
+}
+
+function parseDmGeminiLines(rawText, candidateVas) {
+  const lookup = new Map();
+  candidateVas.forEach((va) => {
+    lookup.set(va.tabKey.toLowerCase(), va.tabKey);
+    lookup.set(va.tabName.toLowerCase(), va.tabKey);
+    lookup.set(va.fullName.toLowerCase(), va.tabKey);
+  });
+
+  const resolveKey = (rawId) => {
+    const clean = String(rawId || "").replace(/[*_`#[\]]/g, "").trim().toLowerCase();
+    if (!clean) return "";
+    if (lookup.has(clean)) return lookup.get(clean);
+    const partial = candidateVas.find(
+      (va) =>
+        va.tabKey.toLowerCase() === clean ||
+        va.tabName.toLowerCase() === clean ||
+        va.fullName.toLowerCase().startsWith(clean)
+    );
+    return partial ? partial.tabKey : "";
+  };
+
+  const results = {};
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[\s*\-•#]+/, "").replace(/\*\*/g, "").trim())
+    .filter(Boolean);
+
+  lines.forEach((line) => {
+    const piped = line.match(
+      /^([^|]+?)\s*\|\s*(\d{1,2}\s+[A-Za-z]+,?\s+\d{2,4}|[A-Za-z]+\s+\d{1,2},?\s+\d{2,4})\s*[:\-–—]\s*(.+)$/
+    );
+    if (piped) {
+      const tabKey = resolveKey(piped[1]);
+      const iso = parseDmFlexibleDateIso(piped[2]);
+      const summary = piped[3].trim();
+      if (tabKey && iso && summary) {
+        if (!results[tabKey]) results[tabKey] = {};
+        results[tabKey][iso] = summary;
+      }
+    }
+  });
+
+  return results;
+}
+
+function resolveDmTargetSheetRow(vaItem, targetIso) {
+  const rows = vaItem.rows || [];
+  if (!rows.length) return null;
+
+  const datedRows = rows
+    .map((r, idx) => {
+      const label = String(r[vaItem.dateKey] || r.Date || r.Week || "").trim();
+      const iso = parseDmFlexibleDateIso(label);
+      return iso ? { row: r, rowIndex: idx, iso, label } : null;
+    })
+    .filter(Boolean);
+
+  const exact = datedRows.find((d) => d.iso === targetIso);
+  if (exact) {
+    return { row: exact.row, rowIndex: exact.rowIndex, sheetDateLabel: exact.label, isExactDateMatch: true };
+  }
+
+  if (datedRows.length) {
+    const onOrBefore = datedRows.filter((d) => d.iso <= targetIso).sort((a, b) => b.iso.localeCompare(a.iso));
+    if (onOrBefore.length) {
+      const best = onOrBefore[0];
+      return { row: best.row, rowIndex: best.rowIndex, sheetDateLabel: best.label, isExactDateMatch: false };
+    }
+    const last = datedRows[datedRows.length - 1];
+    return { row: last.row, rowIndex: last.rowIndex, sheetDateLabel: last.label, isExactDateMatch: false };
+  }
+
+  const lastRow = rows[rows.length - 1];
+  return {
+    row: lastRow,
+    rowIndex: rows.length - 1,
+    sheetDateLabel: String(lastRow[vaItem.dateKey] || "Latest Row"),
+    isExactDateMatch: false
+  };
+}
+
+function buildDmPreviewItems(summariesByTabKey) {
+  const items = [];
+  dmRoster.forEach((va) => {
+    const byIso = summariesByTabKey[va.tabKey] || {};
+    Object.entries(byIso)
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .forEach(([iso, summaryText]) => {
+        if (!summaryText) return;
+        const targetInfo = resolveDmTargetSheetRow(va, iso);
+        if (!targetInfo) return;
+
+        const override = getRowOverride(va.tabKey, targetInfo.row._sheetRow);
+        const existingNote = String(
+          override && override.notes !== undefined
+            ? override.notes
+            : targetInfo.row[va.notesKey] !== undefined
+            ? targetInfo.row[va.notesKey]
+            : targetInfo.row.Notes || ""
+        ).trim();
+
+        items.push({
+          included: true,
+          tabKey: va.tabKey,
+          tabName: va.tabName,
+          fullName: va.fullName,
+          dateIso: iso,
+          dateLongLabel: formatDmLongDate(iso),
+          rowIndex: targetInfo.rowIndex,
+          sheetRow: targetInfo.row._sheetRow,
+          sheetDateLabel: targetInfo.sheetDateLabel,
+          isExactDateMatch: targetInfo.isExactDateMatch,
+          notesCol: va.notesCol,
+          notesKey: va.notesKey,
+          existingNote,
+          summaryText
+        });
+      });
+  });
+  return items;
+}
+
+function showDmModalStep(stepName) {
+  const cfgEl = document.getElementById("dm-step-config");
+  const prevEl = document.getElementById("dm-step-preview");
+  const backBtn = document.getElementById("dm-back-to-config-btn");
+  const runBtn = document.getElementById("dm-run-batch-btn");
+  const runBgBtn = document.getElementById("dm-run-bg-btn");
+  const commitBtn = document.getElementById("dm-commit-preview-btn");
+
+  if (stepName === "preview") {
+    cfgEl.classList.add("hidden");
+    prevEl.classList.remove("hidden");
+    backBtn.classList.remove("hidden");
+    runBtn.classList.add("hidden");
+    if (runBgBtn) runBgBtn.classList.add("hidden");
+    commitBtn.classList.remove("hidden");
+  } else {
+    prevEl.classList.add("hidden");
+    cfgEl.classList.remove("hidden");
+    backBtn.classList.add("hidden");
+    if (!dmIsRunning) {
+      runBtn.classList.remove("hidden");
+      if (runBgBtn) runBgBtn.classList.remove("hidden");
+    }
+    commitBtn.classList.add("hidden");
+  }
+}
+
+function renderDmPreviewPage() {
+  const listEl = document.getElementById("dm-preview-list");
+  const countEl = document.getElementById("dm-prev-selected-count");
+  const pageLabelEl = document.getElementById("dm-prev-page-label");
+  const prevBtn = document.getElementById("dm-prev-page-prev");
+  const nextBtn = document.getElementById("dm-prev-page-next");
+  const toggleAllBtn = document.getElementById("dm-prev-toggle-all");
+
+  const total = dmPreviewItems.length;
+  const totalPages = Math.max(1, Math.ceil(total / DM_PAGE_SIZE));
+  if (dmPreviewPage > totalPages) dmPreviewPage = totalPages;
+  if (dmPreviewPage < 1) dmPreviewPage = 1;
+
+  const startIdx = dmPreviewShowAll ? 0 : (dmPreviewPage - 1) * DM_PAGE_SIZE;
+  const endIdx = dmPreviewShowAll ? total : Math.min(total, startIdx + DM_PAGE_SIZE);
+
+  const checkedCount = dmPreviewItems.filter((i) => i.included).length;
+  countEl.textContent = `${checkedCount}/${total} selected`;
+  pageLabelEl.textContent = dmPreviewShowAll
+    ? `Showing all ${total}`
+    : `Page ${dmPreviewPage} of ${totalPages} (${startIdx + 1}–${endIdx})`;
+  prevBtn.disabled = dmPreviewShowAll || dmPreviewPage <= 1;
+  nextBtn.disabled = dmPreviewShowAll || dmPreviewPage >= totalPages;
+  toggleAllBtn.textContent = dmPreviewShowAll ? "Paginate (10/page)" : `Show All (${total})`;
+
+  const slice = dmPreviewItems.slice(startIdx, endIdx);
+  listEl.innerHTML = slice
+    .map((it, offset) => {
+      const gIdx = startIdx + offset;
+      const prefix = it.isExactDateMatch
+        ? `💬 [Cliq Summary]:`
+        : `💬 [Cliq Summary - ${formatDmShortDate(it.dateIso)}]:`;
+
+      return `
+        <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="inline-flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" class="dm-prev-cb accent-indigo-500" data-idx="${gIdx}" ${it.included ? "checked" : ""} />
+              <span class="font-bold text-white">${escapeHtml(it.fullName)}</span>
+              <span class="font-mono text-teal-300 text-[11px]">(${escapeHtml(it.dateLongLabel)})</span>
+            </label>
+            <span class="text-[10px] px-2 py-0.5 rounded-full font-mono ${
+              it.isExactDateMatch
+                ? "bg-emerald-950 text-emerald-300 border border-emerald-800"
+                : "bg-amber-950 text-amber-300 border border-amber-800"
+            }">
+              ${it.isExactDateMatch ? `Exact Row: ${escapeHtml(it.sheetDateLabel)}` : `Closest Row: ${escapeHtml(it.sheetDateLabel)}`}
+            </span>
+          </div>
+          <div class="text-[10px] font-mono text-slate-400">Prefix: <strong class="text-slate-200">${escapeHtml(prefix)}</strong></div>
+          <textarea rows="2" data-idx="${gIdx}"
+                    class="dm-prev-ta w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-xs text-slate-100 leading-relaxed">${escapeHtml(it.summaryText)}</textarea>
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll(".dm-prev-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const idx = Number(cb.getAttribute("data-idx"));
+      if (dmPreviewItems[idx]) dmPreviewItems[idx].included = cb.checked;
+      countEl.textContent = `${dmPreviewItems.filter((i) => i.included).length}/${dmPreviewItems.length} selected`;
+    });
+  });
+
+  listEl.querySelectorAll(".dm-prev-ta").forEach((ta) => {
+    ta.addEventListener("input", () => {
+      const idx = Number(ta.getAttribute("data-idx"));
+      if (dmPreviewItems[idx]) dmPreviewItems[idx].summaryText = ta.value;
+    });
+  });
+}
+
+async function scrapeDmSelectedVas(overrideParams = null) {
+  const fromIso = (overrideParams && overrideParams.fromIso) || document.getElementById("dm-from-date")?.value;
+  const toIso = (overrideParams && overrideParams.toIso) || document.getElementById("dm-to-date")?.value;
+  const forceRerun = overrideParams ? Boolean(overrideParams.forceRerun) : Boolean(document.getElementById("dm-force-rerun")?.checked);
+  const isSilentBg = Boolean(overrideParams && overrideParams.silent);
+  const statusBox = document.getElementById("dm-status-box");
+
+  if (!fromIso || !toIso || fromIso > toIso) {
+    throw new Error("Select a valid From and To date range.");
+  }
+
+  let selectedVas = [];
+  if (overrideParams && Array.isArray(overrideParams.vas)) {
+    selectedVas = overrideParams.vas;
+  } else {
+    selectedVas = Array.from(document.querySelectorAll(".dm-va-cb:checked"))
+      .map((cb) => dmRoster[Number(cb.getAttribute("data-idx"))])
+      .filter(Boolean);
+  }
+
+  if (!selectedVas.length) {
+    throw new Error("Check at least one VA.");
+  }
+
+  const histResp = await fetch(
+    "https://lva-dashboards-default-rtdb.asia-southeast1.firebasedatabase.app/kitsuneDashboard/siteData/cliqSyncHistory.json"
+  );
+  const remoteHistory = (await histResp.json()) || {};
+
+  const readyEntries = [];
+  for (let i = 0; i < selectedVas.length; i++) {
+    if (dmCancelRequested) break;
+    const va = selectedVas[i];
+    const progressLabel = isSilentBg
+      ? `Auto-checking DMs (${i + 1}/${selectedVas.length})...`
+      : `Syncing DMs (${i + 1}/${selectedVas.length})...`;
+    if (statusBox) {
+      statusBox.textContent = `Step 1/2 [${i + 1}/${selectedVas.length}] Pulling ${va.tabName}'s 1:1 Cliq messages... (Safe to minimize — runs in background)`;
+    }
+    updateDmTriggerButtonUI(progressLabel, false);
+
+    const resp = await fetch(
+      `/api/cliq?action=dm_messages&chid=${encodeURIComponent(va.chid)}&from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&vaName=${encodeURIComponent(va.fullName)}`
+    );
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `Failed fetching DMs for ${va.tabName}`);
+    }
+
+    const vaHist = remoteHistory[va.tabKey] || {};
+    const eligibleDatesObj = {};
+    Object.entries(data.messagesByDate || {}).forEach(([iso, lines]) => {
+      if (!lines || !lines.length) return;
+      if (!forceRerun && vaHist[iso]) return;
+      eligibleDatesObj[iso] = lines;
+    });
+
+    if (Object.keys(eligibleDatesObj).length > 0) {
+      readyEntries.push({ va, eligibleDatesObj });
+    }
+
+    // Relaxed background pacing (1.1s) so Zoho API burst limits are never triggered
+    if (i < selectedVas.length - 1) {
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+  }
+
+  const batchCount = Math.min(3, readyEntries.length || 1);
+  const chunkSize = Math.ceil(readyEntries.length / batchCount);
+  const batches = [];
+  for (let i = 0; i < readyEntries.length; i += chunkSize) {
+    batches.push(readyEntries.slice(i, i + chunkSize));
+  }
+
+  return { readyEntries, batches };
+}
+
+async function executeDmBackgroundSync({ minimizeFirst = false, silentAuto = false, overrideParams = null } = {}) {
+  if (dmIsRunning) return;
+  dmIsRunning = true;
+  dmCancelRequested = false;
+
+  const runBtn = document.getElementById("dm-run-batch-btn");
+  const runBgBtn = document.getElementById("dm-run-bg-btn");
+  const minBgBtn = document.getElementById("dm-minimize-bg-btn");
+  const stopBtn = document.getElementById("dm-stop-batch-btn");
+  const statusBox = document.getElementById("dm-status-box");
+  const modal = document.getElementById("cliq-dm-modal");
+
+  if (runBtn) runBtn.classList.add("hidden");
+  if (runBgBtn) runBgBtn.classList.add("hidden");
+  if (minBgBtn) minBgBtn.classList.remove("hidden");
+  if (stopBtn) stopBtn.classList.remove("hidden");
+
+  if (minimizeFirst && modal) {
+    modal.classList.add("hidden");
+    showToast("⏳ Running Cliq DM sync in background — you'll be prompted when ready!");
+  }
+
+  updateDmTriggerButtonUI(silentAuto ? "Auto-checking DMs..." : "Starting DM Sync...", false);
+
+  try {
+    const { readyEntries, batches } = await scrapeDmSelectedVas(overrideParams);
+    if (!readyEntries.length) {
+      if (statusBox) {
+        statusBox.textContent = "✓ Done — no new unsummarized conversations found in this date range.";
+      }
+      updateDmTriggerButtonUI("", false);
+      if (!silentAuto) {
+        showToast("✓ No new unsummarized Cliq DMs found for that range.");
+      }
+      return;
+    }
+
+    const merged = {};
+    for (let i = 0; i < batches.length; i++) {
+      if (dmCancelRequested) break;
+      const batchEntries = batches[i];
+      const stepLabel = `Summarizing (${i + 1}/${batches.length})...`;
+      if (statusBox) {
+        statusBox.textContent = `Step 2/2 [Batch ${i + 1}/${batches.length}] Summarizing ${batchEntries.length} VA(s) via Gemini API...`;
+      }
+      updateDmTriggerButtonUI(stepLabel, false);
+
+      const transcript = buildDmBatchTranscript(batchEntries, i + 1, batches.length);
+      const resp = await fetch("/api/cliq", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "summarize_dm_batch",
+          transcript
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `Batch ${i + 1} summarization failed`);
+      }
+
+      const parsed = parseDmGeminiLines(
+        data.text,
+        batchEntries.map((b) => b.va)
+      );
+      Object.entries(parsed).forEach(([tabKey, datesMap]) => {
+        merged[tabKey] = { ...(merged[tabKey] || {}), ...datesMap };
+      });
+    }
+
+    const items = buildDmPreviewItems(merged);
+    if (!items.length) {
+      if (statusBox) statusBox.textContent = "⚠️ No formatted summary lines returned.";
+      updateDmTriggerButtonUI("", false);
+      return;
+    }
+
+    dmPreviewItems = items;
+    dmPreviewPage = 1;
+    dmPreviewShowAll = false;
+    if (statusBox) statusBox.textContent = `✓ Ready to preview ${items.length} update(s).`;
+
+    const isModalStillOpen = modal && !modal.classList.contains("hidden");
+    if (isModalStillOpen) {
+      renderDmPreviewPage();
+      showDmModalStep("preview");
+      updateDmTriggerButtonUI("", true);
+    } else {
+      updateDmTriggerButtonUI("", true);
+      showDmReadyBanner(items.length);
+    }
+  } catch (err) {
+    if (statusBox) statusBox.textContent = `⚠️ ${err.message}`;
+    updateDmTriggerButtonUI("", false);
+    if (!silentAuto) {
+      showToast(`⚠️ DM Sync error: ${err.message}`);
+    }
+  } finally {
+    dmIsRunning = false;
+    if (minBgBtn) minBgBtn.classList.add("hidden");
+    if (stopBtn) stopBtn.classList.add("hidden");
+    if (runBtn) runBtn.classList.remove("hidden");
+    if (runBgBtn) runBgBtn.classList.remove("hidden");
+  }
+}
+
+async function maybeTriggerAutoDailyYesterdayDmCheck() {
+  if (hasTriggeredAutoDailyDmCheck || dmIsRunning) return;
+  if (!siteDmAutoCheckCfg || siteDmAutoCheckCfg.enabled !== true) return;
+
+  const roster = buildDmRoster().filter((v) => v.chid);
+  if (!roster.length) return;
+
+  const today = new Date();
+  const todayIso = toLocalIsoDate(today);
+  if (siteDmAutoCheckCfg.lastCheckedDateIso === todayIso) {
+    hasTriggeredAutoDailyDmCheck = true;
+    return;
+  }
+
+  hasTriggeredAutoDailyDmCheck = true;
+  const yest = new Date();
+  yest.setDate(today.getDate() - 1);
+  const yestIso = toLocalIsoDate(yest);
+
+  try {
+    await updateSiteData("cliqDmAutoCheck", {
+      enabled: true,
+      lastCheckedDateIso: todayIso,
+      lastCheckedAt: Date.now()
+    });
+  } catch (_) {}
+
+  setTimeout(() => {
+    if (!dmIsRunning && dmPreviewItems.length === 0) {
+      executeDmBackgroundSync({
+        minimizeFirst: false,
+        silentAuto: true,
+        overrideParams: {
+          fromIso: yestIso,
+          toIso: yestIso,
+          forceRerun: false,
+          silent: true,
+          vas: roster
+        }
+      });
+    }
+  }, 2500);
+}
+
+async function commitDmPreviewItems() {
+  const approved = dmPreviewItems.filter((it) => it.included && String(it.summaryText || "").trim());
+  if (!approved.length) {
+    showToast("⚠️ No items checked to append.");
+    return;
+  }
+
+  const commitBtn = document.getElementById("dm-commit-preview-btn");
+  commitBtn.disabled = true;
+  commitBtn.textContent = "⏳ Appending to Sheet & Dossiers...";
+
+  try {
+    const byCell = new Map();
+    approved.forEach((it) => {
+      const key = `${it.tabKey}__row_${it.sheetRow}`;
+      if (!byCell.has(key)) {
+        byCell.set(key, {
+          ...it,
+          blocks: [],
+          subItems: []
+        });
+      }
+      const bucket = byCell.get(key);
+      const line = it.isExactDateMatch
+        ? `💬 [Cliq Summary]: ${it.summaryText.trim()}`
+        : `💬 [Cliq Summary - ${formatDmShortDate(it.dateIso)}]: ${it.summaryText.trim()}`;
+      bucket.blocks.push(line);
+      bucket.subItems.push(it);
+    });
+
+    for (const bucket of byCell.values()) {
+      const override = getRowOverride(bucket.tabKey, bucket.sheetRow);
+      const latestNote = String(
+        override && override.notes !== undefined ? override.notes : bucket.existingNote || ""
+      ).trim();
+
+      const newBlocks = bucket.blocks.filter((b) => !latestNote.includes(b));
+      if (!newBlocks.length) continue;
+
+      const combinedNote = latestNote ? `${latestNote}\n\n${newBlocks.join("\n")}` : newBlocks.join("\n");
+
+      const tabObj = selectedTabData[bucket.tabKey];
+      if (tabObj && Array.isArray(tabObj.rows)) {
+        const targetRow = tabObj.rows.find((r) => r._sheetRow === bucket.sheetRow);
+        if (targetRow) {
+          if (bucket.notesKey) targetRow[bucket.notesKey] = combinedNote;
+          targetRow.Notes = combinedNote;
+          targetRow.notes = combinedNote;
+        }
+      }
+
+      if (!siteRowOverrides[bucket.tabKey]) siteRowOverrides[bucket.tabKey] = {};
+      siteRowOverrides[bucket.tabKey][`row_${bucket.sheetRow}`] = {
+        ...(siteRowOverrides[bucket.tabKey][`row_${bucket.sheetRow}`] || {}),
+        notes: combinedNote,
+        updatedAt: Date.now()
+      };
+
+      const historyPatch = {};
+      const nowIso = new Date().toISOString();
+      bucket.subItems.forEach((si) => {
+        historyPatch[si.dateIso] = nowIso;
+      });
+
+      const tasks = [
+        updateSiteData(`rowOverrides/${bucket.tabKey}/row_${bucket.sheetRow}`, {
+          notes: combinedNote,
+          updatedAt: Date.now()
+        }),
+        updateSiteData(`cliqSyncHistory/${bucket.tabKey}`, historyPatch)
+      ];
+
+      if (bucket.notesCol) {
+        tasks.push(
+          updateSheetCell({
+            tabName: bucket.tabName,
+            sheetRow: bucket.sheetRow,
+            colIndex: bucket.notesCol,
+            value: combinedNote
+          })
+        );
+      }
+
+      await Promise.all(tasks);
+    }
+
+    dmPreviewItems = [];
+    updateDmTriggerButtonUI("", false);
+    document.getElementById("dm-ready-prompt-banner")?.classList.add("hidden");
+    document.getElementById("cliq-dm-modal").classList.add("hidden");
+    populateVaPills();
+    renderAll();
+    showToast(`✓ Appended ${approved.length} Cliq DM summary(s) to Google Sheets & VA Dossiers!`);
+  } catch (err) {
+    showToast(`⚠️ Error appending DM summaries: ${err.message}`);
+  } finally {
+    commitBtn.disabled = false;
+    commitBtn.textContent = "✅ Proceed & Append Selected";
+  }
+}
+
+// Wire up DM Modal UI buttons
+const openCliqDmBtn = document.getElementById("open-cliq-dm-batch-btn");
+if (openCliqDmBtn) {
+  openCliqDmBtn.addEventListener("click", () => {
+    const modal = document.getElementById("cliq-dm-modal");
+
+    // If background summaries are already prepared and waiting, jump straight to Preview!
+    if (!dmIsRunning && dmPreviewItems.length > 0) {
+      document.getElementById("dm-ready-prompt-banner")?.classList.add("hidden");
+      dmPreviewPage = 1;
+      dmPreviewShowAll = false;
+      renderDmPreviewPage();
+      showDmModalStep("preview");
+      modal.classList.remove("hidden");
+      return;
+    }
+
+    const fromEl = document.getElementById("dm-from-date");
+    const toEl = document.getElementById("dm-to-date");
+    if (fromEl && !fromEl.value && toEl && !toEl.value) {
+      setDmDatePreset("yesterday");
+    }
+
+    syncDmAutoDailyToggleUI();
+    if (!dmIsRunning) {
+      renderDmChecklist();
+      showDmModalStep("config");
+    }
+    modal.classList.remove("hidden");
+  });
+}
+
+document.getElementById("dm-preset-yesterday")?.addEventListener("click", () => setDmDatePreset("yesterday"));
+document.getElementById("dm-preset-3d")?.addEventListener("click", () => setDmDatePreset(3));
+document.getElementById("dm-preset-7d")?.addEventListener("click", () => setDmDatePreset(7));
+
+document.getElementById("dm-auto-daily-toggle")?.addEventListener("change", async (e) => {
+  const enabled = Boolean(e.target.checked);
+  siteDmAutoCheckCfg = { ...(siteDmAutoCheckCfg || {}), enabled };
+  syncDmAutoDailyToggleUI();
+  await updateSiteData("cliqDmAutoCheck", {
+    enabled,
+    updatedAt: Date.now()
+  });
+  showToast(
+    enabled
+      ? "✓ Enabled daily background check for yesterday's Cliq DMs!"
+      : "Paused daily background DM check."
+  );
+});
+
+document.getElementById("dm-modal-close-btn")?.addEventListener("click", () => {
+  document.getElementById("cliq-dm-modal").classList.add("hidden");
+  if (dmIsRunning) {
+    showToast("⏳ DM sync continuing in the background — you'll be prompted when ready!");
+  }
+});
+
+document.getElementById("dm-minimize-bg-btn")?.addEventListener("click", () => {
+  document.getElementById("cliq-dm-modal").classList.add("hidden");
+  showToast("⏳ Minimized to background — you'll be prompted as soon as summaries are ready!");
+});
+
+document.getElementById("dm-sync-links-btn")?.addEventListener("click", async () => {
+  try {
+    await autoLinkCliqDmsFromApi();
+  } catch (err) {
+    document.getElementById("dm-status-box").textContent = `⚠️ ${err.message}`;
+  }
+});
+document.getElementById("dm-select-all-btn")?.addEventListener("click", () => {
+  document.querySelectorAll(".dm-va-cb:not(:disabled)").forEach((cb) => (cb.checked = true));
+});
+document.getElementById("dm-select-none-btn")?.addEventListener("click", () => {
+  document.querySelectorAll(".dm-va-cb").forEach((cb) => (cb.checked = false));
+});
+document.getElementById("dm-back-to-config-btn")?.addEventListener("click", () => showDmModalStep("config"));
+document.getElementById("dm-prev-check-all")?.addEventListener("click", () => {
+  dmPreviewItems.forEach((i) => (i.included = true));
+  renderDmPreviewPage();
+});
+document.getElementById("dm-prev-uncheck-all")?.addEventListener("click", () => {
+  dmPreviewItems.forEach((i) => (i.included = false));
+  renderDmPreviewPage();
+});
+document.getElementById("dm-prev-page-prev")?.addEventListener("click", () => {
+  if (dmPreviewPage > 1) {
+    dmPreviewPage--;
+    renderDmPreviewPage();
+  }
+});
+document.getElementById("dm-prev-page-next")?.addEventListener("click", () => {
+  const totalPages = Math.max(1, Math.ceil(dmPreviewItems.length / DM_PAGE_SIZE));
+  if (dmPreviewPage < totalPages) {
+    dmPreviewPage++;
+    renderDmPreviewPage();
+  }
+});
+document.getElementById("dm-prev-toggle-all")?.addEventListener("click", () => {
+  dmPreviewShowAll = !dmPreviewShowAll;
+  renderDmPreviewPage();
+});
+document.getElementById("dm-commit-preview-btn")?.addEventListener("click", commitDmPreviewItems);
+
+document.getElementById("dm-download-txt-btn")?.addEventListener("click", async () => {
+  if (dmIsRunning) return;
+  dmIsRunning = true;
+  dmCancelRequested = false;
+  const statusBox = document.getElementById("dm-status-box");
+  try {
+    const { readyEntries, batches } = await scrapeDmSelectedVas();
+    if (!readyEntries.length) {
+      statusBox.textContent = "✓ No new unsummarized DM conversations found.";
+      return;
+    }
+    batches.forEach((b, idx) => {
+      const txt = buildDmBatchTranscript(b, idx + 1, batches.length);
+      const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kitsune-cliq-batch-${idx + 1}-of-${batches.length}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 400);
+    });
+    statusBox.textContent = `📥 Downloaded ${batches.length} .txt batch file(s).`;
+  } catch (err) {
+    statusBox.textContent = `⚠️ ${err.message}`;
+  } finally {
+    dmIsRunning = false;
+    updateDmTriggerButtonUI("", false);
+  }
+});
+
+document.getElementById("dm-parse-paste-btn")?.addEventListener("click", () => {
+  const raw = document.getElementById("dm-paste-reply-input").value.trim();
+  if (!raw) return;
+  buildDmRoster();
+  const parsedMap = parseDmGeminiLines(raw, dmRoster);
+  const items = buildDmPreviewItems(parsedMap);
+  if (!items.length) {
+    document.getElementById("dm-status-box").textContent = "⚠️ No matching VA_ID | Date lines found.";
+    return;
+  }
+  dmPreviewItems = items;
+  dmPreviewPage = 1;
+  dmPreviewShowAll = false;
+  renderDmPreviewPage();
+  showDmModalStep("preview");
+});
+
+document.getElementById("dm-stop-batch-btn")?.addEventListener("click", () => {
+  dmCancelRequested = true;
+});
+
+document.getElementById("dm-run-bg-btn")?.addEventListener("click", () => {
+  executeDmBackgroundSync({ minimizeFirst: true, silentAuto: false });
+});
+
+document.getElementById("dm-run-batch-btn")?.addEventListener("click", () => {
+  executeDmBackgroundSync({ minimizeFirst: false, silentAuto: false });
+});

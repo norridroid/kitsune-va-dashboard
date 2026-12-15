@@ -31,6 +31,10 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
+            <button id="open-cliq-dm-batch-btn" type="button"
+                    class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow flex items-center gap-1.5 cursor-pointer transition">
+              <span>💬 Sync Cliq 1:1 DMs</span>
+            </button>
             <a id="open-brief-link" href="#" target="_blank" rel="noopener noreferrer"
                class="hidden px-3 py-1.5 rounded-lg bg-teal-900/70 hover:bg-teal-800 border border-teal-700 text-xs text-teal-200 font-medium">
               Open Account Brief ↗
@@ -54,6 +58,176 @@
       <p class="text-slate-500 text-sm">Select a synced tab above, or go to <a href="tabs.html" class="text-teal-400 underline">Select Tabs</a> to enable tabs.</p>
     </div>
   </main>
+
+  <!-- ====================================================================== -->
+  <!-- SERVERLESS CLIQ 1:1 DM BATCH SUMMARIZER & PAGINATED PREVIEW MODAL      -->
+  <!-- ====================================================================== -->
+  <div id="cliq-dm-modal" class="hidden fixed inset-0 z-[70] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-indigo-700/80 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden text-xs">
+      <!-- Header -->
+      <div class="px-5 py-4 bg-indigo-950/80 border-b border-indigo-800/80 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-bold text-white uppercase tracking-wider">💬 Cliq 1:1 DM Batch Summarizer (Cloud API)</h2>
+          <p class="text-[11px] text-indigo-300 mt-0.5">
+            Runs gently in the background across your selected date range and prompts you when summaries are ready to review.
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="dm-sync-links-btn" type="button"
+                  class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-teal-300 font-semibold cursor-pointer">
+            ↻ Auto-Link Cliq DMs
+          </button>
+          <button id="dm-modal-close-btn" type="button"
+                  class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer">
+            ✕ Close
+          </button>
+        </div>
+      </div>
+
+      <!-- Step 1: Configuration & VA Selection View -->
+      <div id="dm-step-config" class="p-5 overflow-y-auto space-y-4 flex-1">
+        <!-- Date Range & Quick Presets -->
+        <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">📅 Date Range (Defaults to Yesterday)</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" id="dm-preset-yesterday"
+                      class="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-indigo-900/70 border border-slate-700 text-[11px] text-indigo-200 font-semibold cursor-pointer">
+                Yesterday
+              </button>
+              <button type="button" id="dm-preset-3d"
+                      class="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-indigo-900/70 border border-slate-700 text-[11px] text-slate-200 font-semibold cursor-pointer">
+                Last 3 Days
+              </button>
+              <button type="button" id="dm-preset-7d"
+                      class="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-indigo-900/70 border border-slate-700 text-[11px] text-slate-200 font-semibold cursor-pointer">
+                Last 7 Days
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">From Date</label>
+              <input id="dm-from-date" type="date"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100 font-mono" />
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">To Date</label>
+              <input id="dm-to-date" type="date"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100 font-mono" />
+            </div>
+            <div class="flex items-end">
+              <label class="inline-flex items-center gap-2 text-slate-300 cursor-pointer pb-1.5">
+                <input id="dm-force-rerun" type="checkbox" class="accent-indigo-500" />
+                <span>Force re-run already summarized dates</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Optional Daily Automatic Background Check Toggle -->
+          <div class="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+            <label class="inline-flex items-center gap-2.5 cursor-pointer">
+              <input id="dm-auto-daily-toggle" type="checkbox" class="w-4 h-4 accent-emerald-500 cursor-pointer" />
+              <span class="font-semibold text-slate-200">
+                🤖 Auto-check yesterday's DMs in background once daily when opening Dossiers
+              </span>
+            </label>
+            <span id="dm-auto-daily-status" class="text-[10px] font-mono text-slate-400">Off</span>
+          </div>
+        </div>
+
+        <!-- Active VA Selection Checklist -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-bold uppercase text-slate-400">Active VAs (Include / Exclude)</span>
+            <div class="flex items-center gap-3 text-[11px]">
+              <button id="dm-select-all-btn" type="button" class="text-sky-400 hover:underline cursor-pointer">Select All</button>
+              <button id="dm-select-none-btn" type="button" class="text-slate-400 hover:underline cursor-pointer">None</button>
+            </div>
+          </div>
+          <div id="dm-va-checklist" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-52 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-3"></div>
+        </div>
+
+        <div id="dm-status-box" class="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 font-mono text-[11px] text-teal-300">
+          Ready.
+        </div>
+
+        <!-- Optional Manual Paste Fallback Drawer -->
+        <details class="bg-slate-950 border border-slate-800 rounded-xl p-3">
+          <summary class="cursor-pointer text-[11px] font-bold text-slate-400 hover:text-slate-200 select-none">
+            📋 Optional: Download .txt Transcripts Only / Paste Manual Gemini Output
+          </summary>
+          <div class="mt-3 space-y-2.5 pt-2.5 border-t border-slate-800">
+            <div class="flex flex-wrap gap-2">
+              <button id="dm-download-txt-btn" type="button"
+                      class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold cursor-pointer">
+                📥 Download .txt Batches Only
+              </button>
+            </div>
+            <textarea id="dm-paste-reply-input" rows="3"
+                      placeholder="Paste VA_ID | DD Month YYYY: Summary lines here..."
+                      class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 font-mono text-xs text-slate-100"></textarea>
+            <button id="dm-parse-paste-btn" type="button"
+                    class="px-3.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white font-bold cursor-pointer">
+              Preview Pasted Lines
+            </button>
+          </div>
+        </details>
+      </div>
+
+      <!-- Step 2: Paginated Pre-Append Preview View -->
+      <div id="dm-step-preview" class="hidden flex-1 flex flex-col overflow-hidden">
+        <div class="px-5 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <button id="dm-prev-check-all" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold cursor-pointer">✓ All</button>
+            <button id="dm-prev-uncheck-all" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer">☐ None</button>
+            <span id="dm-prev-selected-count" class="font-mono text-teal-300 ml-1"></span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="dm-prev-page-prev" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white font-bold cursor-pointer">◀ Prev</button>
+            <span id="dm-prev-page-label" class="font-mono text-slate-300">Page 1 of 1</span>
+            <button id="dm-prev-page-next" type="button" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white font-bold cursor-pointer">Next ▶</button>
+            <button id="dm-prev-toggle-all" type="button" class="px-2.5 py-1 rounded bg-teal-800 hover:bg-teal-700 text-white font-bold cursor-pointer">Show All</button>
+          </div>
+        </div>
+
+        <div id="dm-preview-list" class="p-5 overflow-y-auto space-y-3 flex-1"></div>
+      </div>
+
+      <!-- Footer -->
+      <div class="px-5 py-3.5 bg-slate-950 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <span id="dm-footer-hint" class="text-[11px] text-slate-400">
+          Appends <code class="text-indigo-300">💬 [Cliq Summary]:</code> non-destructively to Sheet &amp; Dossier Notes
+        </span>
+        <div class="flex items-center gap-2">
+          <button id="dm-back-to-config-btn" type="button" class="hidden px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer">
+            ◀ Back
+          </button>
+          <button id="dm-minimize-bg-btn" type="button"
+                  class="hidden px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-indigo-600/70 text-indigo-200 font-bold cursor-pointer">
+            🔽 Minimize to Background
+          </button>
+          <button id="dm-run-bg-btn" type="button"
+                  class="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-indigo-600/70 text-indigo-200 font-bold cursor-pointer">
+            ▶ Run in Background
+          </button>
+          <button id="dm-run-batch-btn" type="button"
+                  class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow cursor-pointer">
+            ▶ Fetch &amp; Summarize DMs
+          </button>
+          <button id="dm-stop-batch-btn" type="button"
+                  class="hidden px-4 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white font-bold cursor-pointer">
+            ⏹ Stop
+          </button>
+          <button id="dm-commit-preview-btn" type="button"
+                  class="hidden px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow cursor-pointer">
+            ✅ Proceed &amp; Append Selected
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="./js/va-detail.js"></script>
 </body>

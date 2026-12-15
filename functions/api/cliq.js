@@ -3,6 +3,14 @@ const FB_BASE =
   "https://lva-dashboards-default-rtdb.asia-southeast1.firebasedatabase.app/kitsuneDashboard/siteData";
 const FB_INBOX_BASE = `${FB_BASE}/cliqRoomInbox`;
 
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+];
+
+let cachedMemoryToken = null;
+let cachedMemoryExpiresAt = 0;
+
 function toManilaDateParts(ms) {
   const d = new Date(Number(ms) || Date.now());
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -27,11 +35,20 @@ function toManilaDateParts(ms) {
   return { dateIso, timeStr, weekdayName };
 }
 
-function isNoiseMessage(text) {
+function isRoomNoiseMessage(text) {
   const t = String(text || "").trim();
   if (!t) return true;
-  if (/^clocking\s*out[.!]*$/i.test(t)) return true;
-  if (/@all\s+@available/i.test(t) && /CHECK-IN\s*\|/i.test(t)) return true;
+  if (/(\{@participants\}|@all)\s+(\{@available\}|@available)/i.test(t) && /CHECK-IN\s*\|/i.test(t)) {
+    return true;
+  }
+  if (
+    /^https?:\/\/\S+\.(gif|webp|mp4)(\?\S*)?$/i.test(t) ||
+    /^https?:\/\/(media\d*\.)?(giphy\.com|tenor\.com)\/\S+$/i.test(t)
+  ) {
+    return true;
+  }
+  if (/^(clocking\s*(in|out)[,.\s!-]*)?(good\s*)?morning[.!]*$/i.test(t)) return true;
+  if (/^clocking\s*(in|out)[.!]*$/i.test(t)) return true;
   return false;
 }
 
@@ -50,6 +67,28 @@ function extractPlainMessageText(content) {
 }
 
 async function getZohoAccessToken(env) {
+  const now = Date.now();
+  const safetyBufferMs = 10 * 60 * 1000; // Refresh 10 min before 60-min expiry
+
+  // 1. Fast in-isolate memory cache
+  if (cachedMemoryToken && now < cachedMemoryExpiresAt - safetyBufferMs) {
+    return cachedMemoryToken;
+  }
+
+  // 2. Shared Firebase cache across all Cloudflare edge isolates
+  try {
+    const cacheResp = await fetch(`${FB_BASE}/zohoTokenCache.json`);
+    if (cacheResp.ok) {
+      const cached = await cacheResp.json();
+      if (cached && cached.access_token && now < Number(cached.expiresAt || 0) - safetyBufferMs) {
+        cachedMemoryToken = cached.access_token;
+        cachedMemoryExpiresAt = Number(cached.expiresAt);
+        return cachedMemoryToken;
+      }
+    }
+  } catch (_) {}
+
+  // 3. Only hit Zoho OAuth endpoint when no valid cached token exists
   const clientId = String(env.ZOHO_CLIENT_ID || "").trim();
   const clientSecret = String(env.ZOHO_CLIENT_SECRET || "").trim();
   const refreshToken = String(env.ZOHO_REFRESH_TOKEN || "").trim();
@@ -81,7 +120,23 @@ async function getZohoAccessToken(env) {
     throw new Error(`Zoho OAuth refresh failed: ${JSON.stringify(data)}`);
   }
 
-  return data.access_token;
+  const ttlMs = (Number(data.expires_in) || 3600) * 1000;
+  cachedMemoryToken = data.access_token;
+  cachedMemoryExpiresAt = now + ttlMs;
+
+  try {
+    await fetch(`${FB_BASE}/zohoTokenCache.json`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        access_token: cachedMemoryToken,
+        expiresAt: cachedMemoryExpiresAt,
+        updatedAt: now
+      })
+    });
+  } catch (_) {}
+
+  return cachedMemoryToken;
 }
 
 function formatCliqBroadcastText(rawText) {
@@ -122,8 +177,7 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
 }
 
 /**
- * Walks backward through Zoho Cliq message history using `totime` (messages BEFORE timestamp)
- * until reaching messages strictly earlier than `targetDateIso`.
+ * Fetches all room messages for a single targetDateIso (used by hubstaff.html)
  */
 async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
   const recordsMap = {};
@@ -163,7 +217,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       if (dateIso !== targetDateIso) continue;
 
       const text = extractPlainMessageText(m.content);
-      if (isNoiseMessage(text)) continue;
+      if (isRoomNoiseMessage(text)) continue;
 
       const senderObj = m.sender || {};
       const senderId = String(senderObj.id || "unknown").split("_")[0].trim();
@@ -184,10 +238,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
     if (!Number.isFinite(oldestMsInBatch)) break;
     const oldestDateIso = toManilaDateParts(oldestMsInBatch).dateIso;
 
-    // Stop once we have walked strictly earlier than the target date
     if (oldestDateIso < targetDateIso) break;
-
-    // Step backward before the oldest message in this batch
     if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
     beforeTimeMs = oldestMsInBatch - 1;
   }
@@ -195,23 +246,224 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
   return recordsMap;
 }
 
+/**
+ * Lists recent 1:1 DM chats from Zoho Cliq to auto-link VAs who don't have a cliqUrl yet
+ */
+async function listRecentDirectChats(accessToken, cliqDomain) {
+  const url = new URL(`${cliqDomain}/api/v2/chats`);
+  url.searchParams.set("limit", "100");
+  const resp = await fetch(url.toString(), {
+    method: "GET",
+    headers: {
+      Authorization: `Zoho-oauthtoken ${accessToken}`,
+      "Content-Type": "application/json"
+    }
+  });
+  const payload = await resp.json();
+  if (!resp.ok) {
+    throw new Error(`Zoho Cliq Chats list failed (${resp.status}): ${JSON.stringify(payload)}`);
+  }
+
+  const chats = Array.isArray(payload.chats)
+    ? payload.chats
+    : Array.isArray(payload.data)
+    ? payload.data
+    : [];
+
+  return chats
+    .filter((c) => {
+      const chid = String(c.chat_id || c.id || "").trim();
+      const type = String(c.type || "").toLowerCase();
+      if (!chid || chid.startsWith("CT_") || chid.includes("-B")) return false;
+      return !type || type === "buddy" || type === "direct" || type === "personal";
+    })
+    .map((c) => ({
+      chid: String(c.chat_id || c.id || "").trim(),
+      name: String(c.name || c.title || "").trim()
+    }));
+}
+
+/**
+ * Fetches 1:1 DM messages for a specific VA chat ID across [fromIso, toIso] (Asia/Manila)
+ */
+async function fetchDirectMessagesForRange(accessToken, cliqDomain, chid, vaFullName, fromIso, toIso) {
+  const byDate = {};
+  let beforeTimeMs = null;
+
+  for (let page = 0; page < 20; page++) {
+    const url = new URL(`${cliqDomain}/api/v2/chats/${encodeURIComponent(chid)}/messages`);
+    url.searchParams.set("limit", "100");
+    if (beforeTimeMs) {
+      url.searchParams.set("totime", String(beforeTimeMs));
+    }
+
+    const resp = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        Authorization: `Zoho-oauthtoken ${accessToken}`,
+        "Content-Type": "application/json"
+      }
+    });
+
+    const payload = await resp.json();
+    if (!resp.ok) {
+      throw new Error(`Zoho Cliq DM fetch error (${resp.status}): ${JSON.stringify(payload)}`);
+    }
+
+    const messages = Array.isArray(payload.data) ? payload.data : [];
+    if (!messages.length) break;
+
+    let oldestMsInBatch = Infinity;
+
+    for (const m of messages) {
+      const msgTimeMs = Number(m.time || 0);
+      if (!msgTimeMs) continue;
+      if (msgTimeMs < oldestMsInBatch) oldestMsInBatch = msgTimeMs;
+
+      const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
+      if (dateIso < fromIso || dateIso > toIso) continue;
+
+      let text = extractPlainMessageText(m.content);
+      if (!text && m.type && m.type !== "text") {
+        text = `[Shared ${m.type}]`;
+      }
+      if (!text) continue;
+
+      const senderObj = m.sender || {};
+      const senderName = String(senderObj.name || vaFullName || "Sender").trim();
+      const senderLabel = /^norris\b/i.test(senderName) ? "Norris (TL)" : senderName;
+
+      if (!byDate[dateIso]) byDate[dateIso] = [];
+      byDate[dateIso].push({
+        ts: msgTimeMs,
+        line: `${senderLabel}${timeStr ? ` (${timeStr})` : ""}: ${text}`
+      });
+    }
+
+    if (!Number.isFinite(oldestMsInBatch)) break;
+    const oldestDateIso = toManilaDateParts(oldestMsInBatch).dateIso;
+
+    if (oldestDateIso < fromIso) break;
+    if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
+    beforeTimeMs = oldestMsInBatch - 1;
+  }
+
+  const sortedByDate = {};
+  Object.keys(byDate)
+    .sort()
+    .forEach((iso) => {
+      sortedByDate[iso] = byDate[iso]
+        .sort((a, b) => a.ts - b.ts)
+        .map((item) => item.line);
+    });
+
+  return sortedByDate;
+}
+
+/**
+ * Summarizes a batch of VA DM transcripts directly using Cloudflare Workers AI
+ * (Zero regional blocks, zero external API keys required)
+ */
+async function summarizeDmTranscriptWithWorkersAi(env, transcriptText) {
+  if (!env.AI) {
+    throw new Error(
+      "Workers AI binding 'AI' is missing. Add it under Cloudflare Dashboard → Workers & Pages → kitsune-va-dashboard → Settings → Bindings → Add → Workers AI (Variable name: AI)."
+    );
+  }
+
+  const systemInstruction = [
+    "You are a concise executive operations assistant summarizing 1:1 Zoho Cliq coaching and daily check-in conversations between Team Lead Norris and each Virtual Assistant (VA).",
+    "For each VA and each active date section in the transcript, write ONE summary line strictly formatted as:",
+    "VA_ID | DD Month YYYY: [2-3 concise, factual sentences summarizing tasks discussed, blockers/concerns, coaching feedback, and action items]",
+    "Rules:",
+    "1. Strictly respect the GENDER/PRONOUNS specified in each VA's header (e.g., she/her, he/him, they/them).",
+    "2. Use the exact VA_ID and exact DD Month YYYY date shown in the transcript.",
+    "3. Output ONLY the formatted summary lines (no markdown headers, no bullet points, no intro/outro text)."
+  ].join("\n");
+
+  const model = String(env.WORKERS_AI_MODEL || "@cf/meta/llama-3.3-70b-instruct-fp8-fast").trim();
+
+  const result = await env.AI.run(model, {
+    messages: [
+      { role: "system", content: systemInstruction },
+      {
+        role: "user",
+        content: `Summarize the following Zoho Cliq 1:1 conversation transcript:\n\n${transcriptText}`
+      }
+    ],
+    temperature: 0.2,
+    max_tokens: 4096
+  });
+
+  const text = String((result && result.response) || "").trim();
+  if (!text) {
+    throw new Error("Workers AI returned an empty summary.");
+  }
+
+  return text;
+}
+
 export async function onRequestGet(context) {
   const { request, env } = context;
   const url = new URL(request.url);
-  const targetDateIso = String(url.searchParams.get("date") || "").trim();
-
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDateIso)) {
-    return new Response(
-      JSON.stringify({ ok: false, error: "Provide ?date=YYYY-MM-DD" }),
-      { status: 400, headers: { "Content-Type": "application/json" } }
-    );
-  }
+  const action = String(url.searchParams.get("action") || "room").trim();
 
   try {
     const cliqDomain = String(env.ZOHO_CLIQ_DOMAIN || "https://cliq.zoho.com")
       .trim()
       .replace(/\/+$/, "");
     const accessToken = await getZohoAccessToken(env);
+
+    // Action A: List 1:1 DM chats to auto-link VA Dossiers
+    if (action === "list_dm_chats") {
+      const chats = await listRecentDirectChats(accessToken, cliqDomain);
+      return new Response(
+        JSON.stringify({ ok: true, chats }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    // Action B: Fetch 1:1 DM messages for one VA over [from, to]
+    if (action === "dm_messages") {
+      const chid = String(url.searchParams.get("chid") || "").trim();
+      const fromIso = String(url.searchParams.get("from") || "").trim();
+      const toIso = String(url.searchParams.get("to") || "").trim();
+      const vaName = String(url.searchParams.get("vaName") || "").trim();
+
+      if (!chid || !/^\d{4}-\d{2}-\d{2}$/.test(fromIso) || !/^\d{4}-\d{2}-\d{2}$/.test(toIso)) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: "Provide ?action=dm_messages&chid=...&from=YYYY-MM-DD&to=YYYY-MM-DD"
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      const messagesByDate = await fetchDirectMessagesForRange(
+        accessToken,
+        cliqDomain,
+        chid,
+        vaName,
+        fromIso,
+        toIso
+      );
+
+      return new Response(
+        JSON.stringify({ ok: true, chid, fromIso, toIso, messagesByDate }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    // Default Action: Fetch Room Reports for ?date=YYYY-MM-DD (hubstaff.html)
+    const targetDateIso = String(url.searchParams.get("date") || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDateIso)) {
+      return new Response(
+        JSON.stringify({ ok: false, error: "Provide ?date=YYYY-MM-DD" }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     const recordsMap = await fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso);
     const matchedCount = Object.keys(recordsMap).length;
 
@@ -257,6 +509,23 @@ export async function onRequestPost(context) {
   const { request, env } = context;
   try {
     const body = await request.json().catch(() => ({}));
+
+    // Action: Summarize a batch transcript via Cloudflare Workers AI (for va-detail.html DM Batch Sync)
+    if (body && body.action === "summarize_dm_batch") {
+      const transcript = String(body.transcript || "").trim();
+      if (!transcript) {
+        return new Response(
+          JSON.stringify({ ok: false, error: "Empty transcript provided." }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const summaryText = await summarizeDmTranscriptWithWorkersAi(env, transcript);
+      return new Response(
+        JSON.stringify({ ok: true, text: summaryText }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     const cliqDomain = String(env.ZOHO_CLIQ_DOMAIN || "https://cliq.zoho.com")
       .trim()
       .replace(/\/+$/, "");

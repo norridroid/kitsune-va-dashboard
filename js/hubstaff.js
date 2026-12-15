@@ -54,6 +54,11 @@ let cliqPreviewItems = [];
 let isApplyingCliqReports = false;
 let isPullingCliqApi = false;
 
+// Serverless Hubstaff API Sync state
+let isSyncingHubstaffApi = false;
+let hasCheckedAutoHubstaffSync = false;
+const HUBSTAFF_AUTO_SYNC_STALE_MS = 10 * 60 * 1000;
+
 let timeOffData = null;
 let kitsuneMemberNames = new Set();
 
@@ -129,6 +134,54 @@ window.autoResizeWsNote = (el) => {
   el.style.height = "auto";
   el.style.height = el.scrollHeight + "px";
 };
+
+// ============================================================================
+// SERVERLESS HUBSTAFF SYNC (/api/hubstaff — ZERO TAMPERMONKEY)
+// ============================================================================
+async function syncHubstaffFromApi(manualTrigger = true) {
+  if (isSyncingHubstaffApi) return;
+  isSyncingHubstaffApi = true;
+
+  const refreshBtn = document.getElementById("hs-refresh-btn");
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "⏳ Syncing...";
+  }
+  if (statusEl && manualTrigger) {
+    statusEl.textContent = "⏳ Pulling 7-day Work Sessions & Time Off from Hubstaff API...";
+  }
+
+  try {
+    const resp = await fetch("/api/hubstaff", { method: "POST" });
+    const contentType = resp.headers.get("content-type") || "";
+    if (!contentType.includes("application/json")) {
+      throw new Error("Cloudflare Pages Function /api/hubstaff is not deployed yet.");
+    }
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `Hubstaff API HTTP ${resp.status}`);
+    }
+
+    if (manualTrigger) {
+      showWsToast(
+        `✓ Synced ${data.sessionRowCount || 0} Hubstaff session rows (${data.dateRangeLabel || "Last 7 Days"})!`
+      );
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = `⚠️ Hubstaff Sync: ${err.message}`;
+    }
+    if (manualTrigger) {
+      showWsToast(`⚠️ Hubstaff Sync error: ${err.message}`);
+    }
+  } finally {
+    isSyncingHubstaffApi = false;
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "🔄 Sync Hubstaff";
+    }
+  }
+}
 
 // ============================================================================
 // RUNNING MON–FRI WEEK HOURS CALCULATOR (ANCHORED TO SELECTED SESSION DATE)
@@ -387,8 +440,17 @@ function resolveTabEntryByCliqSender(senderId, senderName) {
 function isCliqNoiseMessage(text) {
   const t = String(text || "").trim();
   if (!t) return true;
-  if (/^clocking\s*out[.!]*$/i.test(t)) return true;
-  if (/@all\s+@available/i.test(t) && /CHECK-IN\s*\|/i.test(t)) return true;
+  if (/(\{@participants\}|@all)\s+(\{@available\}|@available)/i.test(t) && /CHECK-IN\s*\|/i.test(t)) {
+    return true;
+  }
+  if (
+    /^https?:\/\/\S+\.(gif|webp|mp4)(\?\S*)?$/i.test(t) ||
+    /^https?:\/\/(media\d*\.)?(giphy\.com|tenor\.com)\/\S+$/i.test(t)
+  ) {
+    return true;
+  }
+  if (/^(clocking\s*(in|out)[,.\s!-]*)?(good\s*)?morning[.!]*$/i.test(t)) return true;
+  if (/^clocking\s*(in|out)[.!]*$/i.test(t)) return true;
   return false;
 }
 
@@ -701,7 +763,7 @@ async function pullCliqReportsFromApi() {
     const contentType = resp.headers.get("content-type") || "";
     if (!contentType.includes("application/json")) {
       throw new Error(
-        "Cloudflare Pages Function /api/cliq is not deployed yet. Push functions/api/cliq.js to Git first."
+        "Cloudflare Pages Function /api/cliq is not deployed yet. Push functions/api/cliq.js first."
       );
     }
 
@@ -1405,13 +1467,18 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
   const liveData = data.hubstaffLive;
   if (!liveData) {
     if (!isUsingManualPaste) {
-      statusEl.textContent = "⏳ Waiting for background Hubstaff tab to sync...";
+      statusEl.textContent = "⏳ No Hubstaff data cached yet — click 🔄 Sync Hubstaff above.";
       document.getElementById("hs-tbody").innerHTML =
-        `<tr><td colspan="9" class="p-6 text-center text-slate-400">Open your pinned Hubstaff Work Sessions tab (with the Kitsune extension enabled) or click <strong>📋 Paste Table Fallback</strong> above.</td></tr>`;
+        `<tr><td colspan="9" class="p-6 text-center text-slate-400">Click <strong>🔄 Sync Hubstaff</strong> above to pull 7-day work sessions directly from Hubstaff API.</td></tr>`;
+    }
+    if (!hasCheckedAutoHubstaffSync) {
+      hasCheckedAutoHubstaffSync = true;
+      syncHubstaffFromApi(false);
     }
   } else {
     allFirebaseRows = Array.isArray(liveData.rows) ? liveData.rows : Object.values(liveData.rows || {});
     if (!isUsingManualPaste) {
+      const syncedMs = liveData.syncedAt ? new Date(liveData.syncedAt).getTime() : 0;
       const syncedTime = liveData.syncedAt
         ? new Date(liveData.syncedAt).toLocaleString([], {
             month: "short",
@@ -1421,7 +1488,15 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
           })
         : "Connected";
       const filterSuffix = liveData.filterName ? ` • ${liveData.filterName}` : "";
-      statusEl.textContent = `✓ Live Sync (${syncedTime}${filterSuffix}) • Change Flag directly in table or click + Align for Shift Notes`;
+      statusEl.textContent = `✓ Cloud Sync (${syncedTime}${filterSuffix}) • Click 🔄 Sync Hubstaff anytime for latest sessions`;
+
+      // Automatically refresh in the background if cached Hubstaff data is >10 minutes old
+      if (!hasCheckedAutoHubstaffSync) {
+        hasCheckedAutoHubstaffSync = true;
+        if (!syncedMs || Date.now() - syncedMs > HUBSTAFF_AUTO_SYNC_STALE_MS) {
+          syncHubstaffFromApi(false);
+        }
+      }
 
       if (isWsActivelyEditing()) {
         hasDeferredWsRender = true;
@@ -1596,7 +1671,7 @@ function renderTimeOffTable() {
   if (!tbody) return;
 
   if (!timeOffData) {
-    tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-400">Open <a href="https://app.hubstaff.com/organizations/700726/time_off_requests" target="_blank" rel="noreferrer" class="text-teal-400 underline">Hubstaff Time Off Requests</a> with the extension reloaded to sync requests automatically.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-400">No time off requests synced yet — click <strong>🔄 Sync Hubstaff</strong> on the Work Sessions tab.</td></tr>`;
     return;
   }
 
@@ -1676,11 +1751,16 @@ latestDayBtn.addEventListener("click", () => {
   renderSelectedDateView();
 });
 
-document.getElementById("hs-refresh-btn").addEventListener("click", () => {
-  isUsingManualPaste = false;
-  expandedRowKeys.clear();
-  rebuildAvailableDatesAndRender(false);
-});
+const hsRefreshBtnEl = document.getElementById("hs-refresh-btn");
+if (hsRefreshBtnEl) {
+  hsRefreshBtnEl.textContent = "🔄 Sync Hubstaff";
+  hsRefreshBtnEl.addEventListener("click", async () => {
+    isUsingManualPaste = false;
+    expandedRowKeys.clear();
+    await syncHubstaffFromApi(true);
+    rebuildAvailableDatesAndRender(false);
+  });
+}
 
 document.getElementById("hs-paste-toggle-btn").addEventListener("click", () => {
   document.getElementById("hs-paste-drawer").classList.toggle("hidden");
@@ -1850,7 +1930,7 @@ function parsePastedHubstaffText(rawText) {
 
   isUsingManualPaste = true;
   expandedRowKeys.clear();
-  statusEl.textContent = `✓ Rendered pasted report (${pastedRows.length} member entries • Click Live Feed to return to auto-sync)`;
+  statusEl.textContent = `✓ Rendered pasted report (${pastedRows.length} member entries • Click 🔄 Sync Hubstaff to return to cloud sync)`;
   rebuildAvailableDatesAndRender(true);
 }
 
