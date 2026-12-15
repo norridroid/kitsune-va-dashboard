@@ -9,14 +9,87 @@ let sodTemplates = {};
 let reminders = {};
 let editingReminderId = null;
 
+const autoToggleEl = document.getElementById("cliq-auto-schedule-toggle");
+const autoStatusEl = document.getElementById("cliq-auto-schedule-status");
+const postCliqNowBtn = document.getElementById("post-cliq-now-btn");
+
 subscribeCached("kitsuneDashboard/siteData", "kitsune_posts_cache", (siteData) => {
   const sd = siteData || {};
   sodTemplates = sd.sodTemplates || {};
   reminders = sd.customReminders || {};
+  const sched = sd.cliqSodSchedule || {};
+
+  if (autoToggleEl) {
+    autoToggleEl.checked = sched.enabled === true;
+  }
+  if (autoStatusEl) {
+    if (sched.enabled === true) {
+      const lastInfo = sched.lastPostedDateIso
+        ? ` • Last sent: ${sched.lastPostedDay || ""} (${sched.lastPostedDateIso})`
+        : " • Armed for next Mon–Fri 5:00 AM";
+      autoStatusEl.textContent = `✓ Active${lastInfo}`;
+      autoStatusEl.className = "text-[11px] font-mono text-emerald-300";
+    } else {
+      autoStatusEl.textContent = "Paused • Toggle on to auto-post saved Mon–Fri templates at 5:00 AM";
+      autoStatusEl.className = "text-[11px] font-mono text-slate-400";
+    }
+  }
+
   renderDayPills();
   document.getElementById("sod-textarea").value = sodTemplates[selectedDay] || "";
   renderReminders();
 });
+
+if (autoToggleEl) {
+  autoToggleEl.addEventListener("change", async (e) => {
+    const enabled = Boolean(e.target.checked);
+    await updateSiteData("cliqSodSchedule", {
+      enabled,
+      updatedAt: Date.now()
+    });
+  });
+}
+
+if (postCliqNowBtn) {
+  postCliqNowBtn.addEventListener("click", async () => {
+    const rawText = document.getElementById("sod-textarea").value;
+    if (!rawText.trim()) {
+      alert("Template textarea is empty.");
+      return;
+    }
+
+    if (!confirm(`Post ${selectedDay}'s SOD template to the Kitsune Cliq room right now?`)) {
+      return;
+    }
+
+    postCliqNowBtn.disabled = true;
+    postCliqNowBtn.textContent = "⏳ Posting to Cliq...";
+
+    try {
+      // Save latest edits to Firebase first so templates stay in sync
+      await updateSiteData("sodTemplates", { [selectedDay]: rawText });
+
+      const resp = await fetch("/api/cliq", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dayName: selectedDay,
+          rawText
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      alert(`✓ Posted ${selectedDay}'s SOD template to Kitsune Cliq room!`);
+    } catch (err) {
+      alert(`⚠️ Error posting to Cliq: ${err.message}`);
+    } finally {
+      postCliqNowBtn.disabled = false;
+      postCliqNowBtn.textContent = "🚀 Post Day to Cliq";
+    }
+  });
+}
 
 function renderDayPills() {
   document.getElementById("day-pills").innerHTML = DAYS.map(

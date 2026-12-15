@@ -52,8 +52,7 @@ let renderedRowsByKey = new Map();
 // Cliq Room Reports state
 let cliqPreviewItems = [];
 let isApplyingCliqReports = false;
-let isWaitingForCliqPull = false;
-let lastObservedCliqFetchTs = 0;
+let isPullingCliqApi = false;
 
 let timeOffData = null;
 let kitsuneMemberNames = new Set();
@@ -340,7 +339,7 @@ window.hideWsMemberHover = () => {
 window.addEventListener("scroll", window.hideWsMemberHover, true);
 
 // ============================================================================
-// ON-DEMAND CLIQ CHATROOM REPORTS (UID PRIMARY MATCH + LINE-LEVEL DELTA MERGE)
+// SERVERLESS CLIQ CHATROOM REPORTS (/api/cliq + LINE-LEVEL DELTA MERGE)
 // ============================================================================
 function extractCliqUserIdFromProfile(profile) {
   if (!profile) return "";
@@ -450,13 +449,6 @@ function getExistingNoteTextForTab(tabKey) {
   ).trim();
 }
 
-/**
- * Computes the line-level delta between a single incoming Cliq message segment
- * and the VA's existing Notes cell:
- * - If existingNote is empty -> returns full segment as new.
- * - If all content lines already exist in existingNote -> status = "duplicate".
- * - If some lines exist and some are missing -> status = "partial", returning only missing lines + their parent section headers.
- */
 function extractDeltaFromMessageSegment(rawMsgText, timePrefix, existingNoteText) {
   const cleanRaw = String(rawMsgText || "")
     .replace(/^\[\d{1,2}:\d{2}\s*(?:AM|PM)\]\s*/i, "")
@@ -474,7 +466,6 @@ function extractDeltaFromMessageSegment(rawMsgText, timePrefix, existingNoteText
     };
   }
 
-  // Build normalized line set + full-text blob from existing Note for fast & accurate matching
   const existingLinesSet = new Set(
     normExisting
       .split("\n")
@@ -490,7 +481,6 @@ function extractDeltaFromMessageSegment(rawMsgText, timePrefix, existingNoteText
     return false;
   };
 
-  // Fast path: entire message block already exists verbatim
   const normWhole = normalizeForVerbatimCompare(cleanRaw);
   if (normWhole && normExisting.includes(normWhole)) {
     return {
@@ -502,7 +492,6 @@ function extractDeltaFromMessageSegment(rawMsgText, timePrefix, existingNoteText
     };
   }
 
-  // Line-by-line delta pass with section-header preservation
   const lines = cleanRaw.split(/\r?\n/);
   const resultLines = [];
   let pendingHeader = null;
@@ -523,7 +512,6 @@ function extractDeltaFromMessageSegment(rawMsgText, timePrefix, existingNoteText
       continue;
     }
 
-    // Line is missing from existing Notes — attach its section header if one was pending
     if (pendingHeader !== null) {
       if (resultLines.length > 0) resultLines.push("");
       resultLines.push(pendingHeader);
@@ -621,9 +609,9 @@ function updateCliqRoomBadgeCount() {
   }
 }
 
-function buildCliqPreviewItemsFromInbox() {
+function buildCliqPreviewItemsFromInbox(overrideDayBucket = null) {
   const iso = parseFlexibleDateToIso(selectedDate);
-  const dayBucket = getDayCliqInboxBucket(iso);
+  const dayBucket = overrideDayBucket || getDayCliqInboxBucket(iso);
   const msgs = Object.entries(dayBucket)
     .filter(([k, m]) => k !== "_lastFetchMeta" && m && !isCliqNoiseMessage(m.text))
     .map(([msgKey, m]) => ({ msgKey, ...(m || {}) }))
@@ -668,7 +656,7 @@ function buildCliqPreviewItemsFromInbox() {
       ...item,
       ...evalRes,
       existingNote,
-      mergeMode, // "delta" | "full"
+      mergeMode,
       checked: Boolean(item.tabKey) && !evalRes.allAlreadyInNotes,
       verbatimText: evalRes.allAlreadyInNotes
         ? evalRes.fullText
@@ -679,57 +667,83 @@ function buildCliqPreviewItemsFromInbox() {
   });
 }
 
-function triggerCliqUserscriptPull() {
+async function pullCliqReportsFromApi() {
+  if (isPullingCliqApi) return;
+
   const iso = parseFlexibleDateToIso(selectedDate);
   if (!iso) {
     showWsToast("⚠️ Select a valid Session Date first.");
     return;
   }
 
-  const dayBucket = getDayCliqInboxBucket(iso);
-  lastObservedCliqFetchTs = Number((dayBucket._lastFetchMeta && dayBucket._lastFetchMeta.fetchedAt) || 0);
-  isWaitingForCliqPull = true;
-
+  isPullingCliqApi = true;
+  if (cliqRefetchNowBtn) {
+    cliqRefetchNowBtn.disabled = true;
+    cliqRefetchNowBtn.textContent = "⏳ Fetching...";
+  }
   if (cliqModalDatePillEl) cliqModalDatePillEl.textContent = selectedDate;
   if (cliqModalStatusSubEl) {
-    cliqModalStatusSubEl.textContent = `⏳ Opening Zoho Cliq room & extracting messages for ${selectedDate}...`;
+    cliqModalStatusSubEl.textContent = `⏳ Fetching messages from Zoho Cliq API for ${selectedDate}...`;
   }
   if (cliqRoomModalEl) cliqRoomModalEl.classList.remove("hidden");
   if (cliqPreviewListEl) {
     cliqPreviewListEl.innerHTML = `
       <div class="bg-slate-950 border border-indigo-700/60 rounded-xl p-8 text-center space-y-2">
-        <div class="text-sm font-bold text-indigo-300 animate-pulse">⏳ Pulling Cliq Room Reports for ${escapeHtml(selectedDate)}...</div>
+        <div class="text-sm font-bold text-indigo-300 animate-pulse">⏳ Fetching Cliq Room Reports for ${escapeHtml(selectedDate)}...</div>
         <p class="text-[11px] text-slate-400">
-          Your Tampermonkey script is opening the Kitsune Cliq room, reading all messages for <strong>${escapeHtml(selectedDate)}</strong>, and syncing them back here automatically.
+          Querying Zoho Cliq directly via Cloudflare Pages API (<code class="font-mono">/api/cliq</code>) — works on any device with zero browser scripts.
         </p>
       </div>`;
   }
 
-  window.dispatchEvent(
-    new CustomEvent("kitsune-request-cliq-fetch", {
-      detail: {
-        targetDateIso: iso,
-        targetDateLabel: selectedDate
-      }
-    })
-  );
+  try {
+    const resp = await fetch(`/api/cliq?date=${encodeURIComponent(iso)}`);
+    const contentType = resp.headers.get("content-type") || "";
+    if (!contentType.includes("application/json")) {
+      throw new Error(
+        "Cloudflare Pages Function /api/cliq is not deployed yet. Push functions/api/cliq.js to Git first."
+      );
+    }
 
-  clearTimeout(window._cliqPullTimeout);
-  window._cliqPullTimeout = setTimeout(() => {
-    if (!isWaitingForCliqPull) return;
-    isWaitingForCliqPull = false;
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `API returned HTTP ${resp.status}`);
+    }
+
+    if (!latestDashboardData.siteData) latestDashboardData.siteData = {};
+    if (!latestDashboardData.siteData.cliqRoomInbox) latestDashboardData.siteData.cliqRoomInbox = {};
+    latestDashboardData.siteData.cliqRoomInbox[iso] = data.records || {};
+
+    updateCliqRoomBadgeCount();
+
     if (cliqModalStatusSubEl) {
       cliqModalStatusSubEl.textContent =
         "Primary Match: Sender User ID (uid) • Smart Delta Merge (Extracts missing lines when partial notes exist)";
     }
-    cliqPreviewItems = buildCliqPreviewItemsFromInbox();
+
+    cliqPreviewItems = buildCliqPreviewItemsFromInbox(data.records || {});
     renderCliqPreviewList();
-  }, 15000);
+  } catch (err) {
+    if (cliqModalStatusSubEl) {
+      cliqModalStatusSubEl.textContent = `⚠️ ${err.message}`;
+    }
+    if (cliqPreviewListEl) {
+      cliqPreviewListEl.innerHTML = `
+        <div class="bg-rose-950/30 border border-rose-800/80 rounded-xl p-6 text-center space-y-2">
+          <p class="text-rose-200 font-bold text-xs">⚠️ Could not fetch from Zoho Cliq API</p>
+          <p class="text-[11px] text-rose-300/90 font-mono break-all">${escapeHtml(err.message)}</p>
+        </div>`;
+    }
+  } finally {
+    isPullingCliqApi = false;
+    if (cliqRefetchNowBtn) {
+      cliqRefetchNowBtn.disabled = false;
+      cliqRefetchNowBtn.textContent = "🔄 Re-Pull from Cliq";
+    }
+  }
 }
 
 window.closeCliqRoomModal = () => {
-  isWaitingForCliqPull = false;
-  clearTimeout(window._cliqPullTimeout);
   if (cliqRoomModalEl) cliqRoomModalEl.classList.add("hidden");
 };
 
@@ -801,7 +815,7 @@ function renderCliqPreviewList() {
       <div class="bg-slate-950 border border-slate-800 rounded-xl p-6 text-center space-y-2">
         <p class="text-slate-300 font-semibold">No Cliq room reports found for <span class="text-indigo-300 font-mono">${escapeHtml(selectedDate || "this date")}</span>.</p>
         <p class="text-[11px] text-slate-400">
-          Make sure your updated <strong>Cliq Daily Report Format Posting (v2.3)</strong> Tampermonkey script is enabled, then click <strong class="text-indigo-300">🔄 Re-Pull from Cliq</strong> above.
+          Click <strong class="text-indigo-300">🔄 Re-Pull from Cliq</strong> above to query Zoho Cliq again for this date.
         </p>
       </div>`;
     return;
@@ -968,7 +982,6 @@ async function applySelectedCliqReports() {
 
       let finalPayloadText = String(item.verbatimText || "").trim();
 
-      // If in "delta" mode, run one final line-level deduplication pass against live Notes
       if (item.mergeMode === "delta" && existingNote) {
         const candidateSegments = finalPayloadText
           .split(/\n\n---\n\n/)
@@ -1068,20 +1081,11 @@ async function applySelectedCliqReports() {
 
 if (hsPullCliqBtn) {
   hsPullCliqBtn.addEventListener("click", () => {
-    const iso = parseFlexibleDateToIso(selectedDate);
-    const existing = buildCliqPreviewItemsFromInbox();
-    if (existing.length > 0 && iso) {
-      if (cliqModalDatePillEl) cliqModalDatePillEl.textContent = selectedDate;
-      if (cliqRoomModalEl) cliqRoomModalEl.classList.remove("hidden");
-      cliqPreviewItems = existing;
-      renderCliqPreviewList();
-    } else {
-      triggerCliqUserscriptPull();
-    }
+    pullCliqReportsFromApi();
   });
 }
 if (cliqRefetchNowBtn) {
-  cliqRefetchNowBtn.addEventListener("click", () => triggerCliqUserscriptPull());
+  cliqRefetchNowBtn.addEventListener("click", () => pullCliqReportsFromApi());
 }
 if (cliqModalCloseBtn) {
   cliqModalCloseBtn.addEventListener("click", () => window.closeCliqRoomModal());
@@ -1426,21 +1430,6 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
         rebuildAvailableDatesAndRender(false);
       }
     }
-  }
-
-  // Check if an on-demand Cliq userscript pull just completed for the selected date
-  const iso = parseFlexibleDateToIso(selectedDate);
-  const dayBucket = getDayCliqInboxBucket(iso);
-  const newFetchTs = Number((dayBucket._lastFetchMeta && dayBucket._lastFetchMeta.fetchedAt) || 0);
-  if (isWaitingForCliqPull && newFetchTs > lastObservedCliqFetchTs) {
-    isWaitingForCliqPull = false;
-    clearTimeout(window._cliqPullTimeout);
-    if (cliqModalStatusSubEl) {
-      cliqModalStatusSubEl.textContent =
-        "Primary Match: Sender User ID (uid) • Smart Delta Merge (Extracts missing lines when partial notes exist)";
-    }
-    cliqPreviewItems = buildCliqPreviewItemsFromInbox();
-    renderCliqPreviewList();
   }
 
   updateCliqRoomBadgeCount();

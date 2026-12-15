@@ -1,0 +1,17 @@
+name: Auto-Post Mon-Fri 5AM SOD to Cliq
+
+on:
+  schedule:
+    # 21:00 UTC Sun-Thu = 05:00 AM Asia/Manila Mon-Fri
+    - cron: "0 21 * * 0-4"
+  workflow_dispatch:
+
+jobs:
+  post-sod:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Kitsune Cliq SOD Endpoint
+        run: |
+          curl -fsS -X POST "https://kitsune-va-dashboard.pages.dev/api/cliq" \
+            -H "Content-Type: application/json" \
+            -d '{"source":"github-actions-cron"}'
