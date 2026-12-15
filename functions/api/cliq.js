@@ -35,6 +35,20 @@ function isNoiseMessage(text) {
   return false;
 }
 
+function extractPlainMessageText(content) {
+  if (!content) return "";
+  if (typeof content === "string") return content.trim();
+  if (typeof content === "object") {
+    const raw =
+      content.text ||
+      content.message ||
+      (content.card && content.card.title) ||
+      "";
+    return String(raw || "").trim();
+  }
+  return String(content).trim();
+}
+
 async function getZohoAccessToken(env) {
   const clientId = String(env.ZOHO_CLIENT_ID || "").trim();
   const clientSecret = String(env.ZOHO_CLIENT_SECRET || "").trim();
@@ -107,15 +121,19 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
   return raw ? JSON.parse(raw) : { ok: true };
 }
 
+/**
+ * Walks backward through Zoho Cliq message history using `totime` (messages BEFORE timestamp)
+ * until reaching messages strictly earlier than `targetDateIso`.
+ */
 async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
   const recordsMap = {};
-  let fromTime = null;
+  let beforeTimeMs = null;
 
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; page < 25; page++) {
     const url = new URL(`${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/messages`);
     url.searchParams.set("limit", "100");
-    if (fromTime) {
-      url.searchParams.set("fromtime", String(fromTime));
+    if (beforeTimeMs) {
+      url.searchParams.set("totime", String(beforeTimeMs));
     }
 
     const resp = await fetch(url.toString(), {
@@ -144,11 +162,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
       if (dateIso !== targetDateIso) continue;
 
-      const rawText =
-        typeof m.content === "string"
-          ? m.content
-          : (m.content && (m.content.text || m.content.message)) || "";
-      const text = String(rawText || "").trim();
+      const text = extractPlainMessageText(m.content);
       if (isNoiseMessage(text)) continue;
 
       const senderObj = m.sender || {};
@@ -170,9 +184,12 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
     if (!Number.isFinite(oldestMsInBatch)) break;
     const oldestDateIso = toManilaDateParts(oldestMsInBatch).dateIso;
 
+    // Stop once we have walked strictly earlier than the target date
     if (oldestDateIso < targetDateIso) break;
-    if (fromTime && oldestMsInBatch >= fromTime) break;
-    fromTime = oldestMsInBatch - 1;
+
+    // Step backward before the oldest message in this batch
+    if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
+    beforeTimeMs = oldestMsInBatch - 1;
   }
 
   return recordsMap;
@@ -245,7 +262,7 @@ export async function onRequestPost(context) {
       .replace(/\/+$/, "");
     const accessToken = await getZohoAccessToken(env);
 
-    // Mode 1: Direct text passed from posts.html ("Post Day Now")
+    // Mode 1: Direct text passed from posts.html ("Post Day to Cliq")
     if (body && typeof body.rawText === "string" && body.rawText.trim()) {
       const formatted = formatCliqBroadcastText(body.rawText);
       const result = await postMessageToCliqChat(accessToken, cliqDomain, formatted);
