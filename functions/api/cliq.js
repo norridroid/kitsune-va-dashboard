@@ -174,24 +174,32 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
   return raw ? JSON.parse(raw) : { ok: true };
 }
 
-async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
-  const recordsMap = {};
-  let beforeTimeMs = null;
+/**
+ * Shared pagination helper for Zoho Cliq chat history (/api/v2/chats/:id/messages).
+ * Bounds pages per request to prevent Cloudflare Worker Error 1102 while returning
+ * nextBeforeTimeMs when more older history may exist before stopBeforeMs.
+ */
+async function paginateChatMessages(
+  accessToken,
+  cliqDomain,
+  chatId,
+  { initialBeforeMs = null, maxPages = 3, stopBeforeMs = null, onBatch }
+) {
+  let beforeTimeMs =
+    Number.isFinite(Number(initialBeforeMs)) && Number(initialBeforeMs) > 0
+      ? Number(initialBeforeMs)
+      : null;
+
+  let pagesFetched = 0;
+  let rawDataLengthTotal = 0;
+  let firstBatchCount = 0;
   let newestMsSeen = -Infinity;
   let oldestMsSeen = Infinity;
-  const targetStartMs = manilaStartOfDayMs(targetDateIso);
+  let hasMore = false;
+  let nextBeforeTimeMs = null;
 
-  const rawDebug = {
-    pagesFetched: 0,
-    rawDataLengthTotal: 0,
-    firstBatchCount: 0,
-    newestDateIso: null,
-    oldestDateIso: null,
-    samples: []
-  };
-
-  for (let page = 0; page < 3; page++) {
-    const url = new URL(`${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/messages`);
+  for (let page = 0; page < maxPages; page++) {
+    const url = new URL(`${cliqDomain}/api/v2/chats/${encodeURIComponent(chatId)}/messages`);
     url.searchParams.set("limit", "100");
     if (beforeTimeMs) {
       url.searchParams.set("totime", String(beforeTimeMs));
@@ -210,10 +218,10 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       throw new Error(`Zoho Cliq API error (${resp.status}): ${JSON.stringify(payload)}`);
     }
 
-    rawDebug.pagesFetched++;
+    pagesFetched++;
     const messages = Array.isArray(payload.data) ? payload.data : [];
-    if (page === 0) rawDebug.firstBatchCount = messages.length;
-    rawDebug.rawDataLengthTotal += messages.length;
+    if (page === 0) firstBatchCount = messages.length;
+    rawDataLengthTotal += messages.length;
     if (!messages.length) break;
 
     let oldestMsInBatch = Infinity;
@@ -224,55 +232,118 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       if (msgTimeMs < oldestMsInBatch) oldestMsInBatch = msgTimeMs;
       if (msgTimeMs < oldestMsSeen) oldestMsSeen = msgTimeMs;
       if (msgTimeMs > newestMsSeen) newestMsSeen = msgTimeMs;
+    }
 
-      const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
-      const text = extractPlainMessageText(m.content);
-      const noise = isRoomNoiseMessage(text);
-
-      if (rawDebug.samples.length < 5) {
-        rawDebug.samples.push({
-          rawTime: m.time,
-          dateIso,
-          timeStr,
-          sender: (m.sender && m.sender.name) || "",
-          contentType: typeof m.content,
-          msgType: m.type || null,
-          noise,
-          textPreview: text.slice(0, 80)
-        });
-      }
-
-      if (dateIso !== targetDateIso) continue;
-      if (noise) continue;
-
-      const senderObj = m.sender || {};
-      const senderId = String(senderObj.id || "unknown").split("_")[0].trim();
-      const senderName = String(senderObj.name || "Unknown VA").trim();
-      const rawMsgId = String(m.id || msgTimeMs).trim();
-      const safeKey = `${senderId}_${rawMsgId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-
-      recordsMap[safeKey] = {
-        senderId,
-        senderName,
-        text,
-        timeStr,
-        timestamp: msgTimeMs,
-        dateIso
-      };
+    if (typeof onBatch === "function") {
+      onBatch(messages, page);
     }
 
     if (!Number.isFinite(oldestMsInBatch)) break;
-    if (Number.isFinite(targetStartMs) && oldestMsInBatch < targetStartMs) break;
     if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
-    beforeTimeMs = oldestMsInBatch - 1;
+
+    const candidateBeforeMs = oldestMsInBatch - 1;
+    const reachedStartBoundary =
+      Number.isFinite(Number(stopBeforeMs)) && oldestMsInBatch < Number(stopBeforeMs);
+
+    if (reachedStartBoundary) {
+      break;
+    }
+
+    if (page === maxPages - 1) {
+      hasMore = true;
+      nextBeforeTimeMs = candidateBeforeMs;
+      break;
+    }
+
+    beforeTimeMs = candidateBeforeMs;
   }
 
-  if (Number.isFinite(newestMsSeen)) {
-    rawDebug.newestDateIso = toManilaDateParts(newestMsSeen).dateIso;
-  }
-  if (Number.isFinite(oldestMsSeen)) {
-    rawDebug.oldestDateIso = toManilaDateParts(oldestMsSeen).dateIso;
-  }
+  return {
+    pagesFetched,
+    rawDataLengthTotal,
+    firstBatchCount,
+    newestDateIso: Number.isFinite(newestMsSeen) ? toManilaDateParts(newestMsSeen).dateIso : null,
+    oldestDateIso: Number.isFinite(oldestMsSeen) ? toManilaDateParts(oldestMsSeen).dateIso : null,
+    hasMore,
+    nextBeforeTimeMs
+  };
+}
+
+async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, initialBeforeMs = null) {
+  const recordsMap = {};
+  const targetStartMs = manilaStartOfDayMs(targetDateIso);
+  let targetDateRawCount = 0;
+  const samples = [];
+
+  const pageMeta = await paginateChatMessages(accessToken, cliqDomain, TARGET_CHAT_ID, {
+    initialBeforeMs,
+    maxPages: 3,
+    stopBeforeMs: targetStartMs,
+    onBatch: (messages) => {
+      for (const m of messages) {
+        const msgTimeMs = Number(m.time || 0);
+        if (!msgTimeMs) continue;
+
+        const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
+        if (dateIso !== targetDateIso) continue;
+
+        targetDateRawCount++;
+        const text = extractPlainMessageText(m.content);
+        const noise = isRoomNoiseMessage(text);
+
+        if (samples.length < 5) {
+          const contentKeys =
+            m.content && typeof m.content === "object" ? Object.keys(m.content) : [];
+          let contentSnippet = "";
+          try {
+            contentSnippet = JSON.stringify(m.content || "").slice(0, 140);
+          } catch (_) {}
+
+          samples.push({
+            rawTime: m.time,
+            dateIso,
+            timeStr,
+            sender: (m.sender && m.sender.name) || "",
+            contentType: typeof m.content,
+            contentKeys,
+            msgType: m.type || null,
+            noise,
+            textPreview: text.slice(0, 80),
+            contentSnippet
+          });
+        }
+
+        if (noise) continue;
+
+        const senderObj = m.sender || {};
+        const senderId = String(senderObj.id || "unknown").split("_")[0].trim();
+        const senderName = String(senderObj.name || "Unknown VA").trim();
+        const rawMsgId = String(m.id || msgTimeMs).trim();
+        const safeKey = `${senderId}_${rawMsgId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+
+        recordsMap[safeKey] = {
+          senderId,
+          senderName,
+          text,
+          timeStr,
+          timestamp: msgTimeMs,
+          dateIso
+        };
+      }
+    }
+  });
+
+  const rawDebug = {
+    pagesFetched: pageMeta.pagesFetched,
+    rawDataLengthTotal: pageMeta.rawDataLengthTotal,
+    firstBatchCount: pageMeta.firstBatchCount,
+    newestDateIso: pageMeta.newestDateIso,
+    oldestDateIso: pageMeta.oldestDateIso,
+    targetDateRawCount,
+    hasMore: pageMeta.hasMore,
+    nextBeforeTimeMs: pageMeta.nextBeforeTimeMs,
+    samples
+  };
 
   return { recordsMap, rawDebug };
 }
@@ -311,67 +382,48 @@ async function listRecentDirectChats(accessToken, cliqDomain) {
     }));
 }
 
-async function fetchDirectMessagesForRange(accessToken, cliqDomain, chid, vaFullName, fromIso, toIso) {
+async function fetchDirectMessagesForRange(
+  accessToken,
+  cliqDomain,
+  chid,
+  vaFullName,
+  fromIso,
+  toIso,
+  initialBeforeMs = null
+) {
   const byDate = {};
-  let beforeTimeMs = null;
+  const fromStartMs = manilaStartOfDayMs(fromIso);
 
-  for (let page = 0; page < 20; page++) {
-    const url = new URL(`${cliqDomain}/api/v2/chats/${encodeURIComponent(chid)}/messages`);
-    url.searchParams.set("limit", "100");
-    if (beforeTimeMs) {
-      url.searchParams.set("totime", String(beforeTimeMs));
-    }
+  const pageMeta = await paginateChatMessages(accessToken, cliqDomain, chid, {
+    initialBeforeMs,
+    maxPages: 4,
+    stopBeforeMs: fromStartMs,
+    onBatch: (messages) => {
+      for (const m of messages) {
+        const msgTimeMs = Number(m.time || 0);
+        if (!msgTimeMs) continue;
 
-    const resp = await fetch(url.toString(), {
-      method: "GET",
-      headers: {
-        Authorization: `Zoho-oauthtoken ${accessToken}`,
-        "Content-Type": "application/json"
+        const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
+        if (dateIso < fromIso || dateIso > toIso) continue;
+
+        let text = extractPlainMessageText(m.content);
+        if (!text && m.type && m.type !== "text") {
+          text = `[Shared ${m.type}]`;
+        }
+        if (!text) continue;
+
+        const senderObj = m.sender || {};
+        const senderName = String(senderObj.name || vaFullName || "Sender").trim();
+        const senderLabel = /^norris\b/i.test(senderName) ? "Norris (TL)" : senderName;
+
+        if (!byDate[dateIso]) byDate[dateIso] = [];
+        byDate[dateIso].push({
+          ts: msgTimeMs,
+          line: `${senderLabel}${timeStr ? ` (${timeStr})` : ""}: ${text}`
+        });
       }
-    });
-
-    const payload = await resp.json();
-    if (!resp.ok) {
-      throw new Error(`Zoho Cliq DM fetch error (${resp.status}): ${JSON.stringify(payload)}`);
     }
-
-    const messages = Array.isArray(payload.data) ? payload.data : [];
-    if (!messages.length) break;
-
-    let oldestMsInBatch = Infinity;
-
-    for (const m of messages) {
-      const msgTimeMs = Number(m.time || 0);
-      if (!msgTimeMs) continue;
-      if (msgTimeMs < oldestMsInBatch) oldestMsInBatch = msgTimeMs;
-
-      const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
-      if (dateIso < fromIso || dateIso > toIso) continue;
-
-      let text = extractPlainMessageText(m.content);
-      if (!text && m.type && m.type !== "text") {
-        text = `[Shared ${m.type}]`;
-      }
-      if (!text) continue;
-
-      const senderObj = m.sender || {};
-      const senderName = String(senderObj.name || vaFullName || "Sender").trim();
-      const senderLabel = /^norris\b/i.test(senderName) ? "Norris (TL)" : senderName;
-
-      if (!byDate[dateIso]) byDate[dateIso] = [];
-      byDate[dateIso].push({
-        ts: msgTimeMs,
-        line: `${senderLabel}${timeStr ? ` (${timeStr})` : ""}: ${text}`
-      });
-    }
-
-    if (!Number.isFinite(oldestMsInBatch)) break;
-    const oldestDateIso = toManilaDateParts(oldestMsInBatch).dateIso;
-
-    if (oldestDateIso < fromIso) break;
-    if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
-    beforeTimeMs = oldestMsInBatch - 1;
-  }
+  });
 
   const sortedByDate = {};
   Object.keys(byDate)
@@ -382,7 +434,11 @@ async function fetchDirectMessagesForRange(accessToken, cliqDomain, chid, vaFull
         .map((item) => item.line);
     });
 
-  return sortedByDate;
+  return {
+    messagesByDate: sortedByDate,
+    hasMore: pageMeta.hasMore,
+    nextBeforeTimeMs: pageMeta.nextBeforeTimeMs
+  };
 }
 
 async function summarizeDmTranscriptWithWorkersAi(env, transcriptText) {
@@ -448,6 +504,8 @@ export async function onRequestGet(context) {
       const fromIso = String(url.searchParams.get("from") || "").trim();
       const toIso = String(url.searchParams.get("to") || "").trim();
       const vaName = String(url.searchParams.get("vaName") || "").trim();
+      const beforeMsParam = url.searchParams.get("beforeMs") || url.searchParams.get("totime");
+      const beforeMs = beforeMsParam ? Number(beforeMsParam) : null;
 
       if (!chid || !/^\d{4}-\d{2}-\d{2}$/.test(fromIso) || !/^\d{4}-\d{2}-\d{2}$/.test(toIso)) {
         return new Response(
@@ -459,17 +517,26 @@ export async function onRequestGet(context) {
         );
       }
 
-      const messagesByDate = await fetchDirectMessagesForRange(
+      const dmResult = await fetchDirectMessagesForRange(
         accessToken,
         cliqDomain,
         chid,
         vaName,
         fromIso,
-        toIso
+        toIso,
+        beforeMs
       );
 
       return new Response(
-        JSON.stringify({ ok: true, chid, fromIso, toIso, messagesByDate }),
+        JSON.stringify({
+          ok: true,
+          chid,
+          fromIso,
+          toIso,
+          messagesByDate: dmResult.messagesByDate,
+          hasMore: dmResult.hasMore,
+          nextBeforeTimeMs: dmResult.nextBeforeTimeMs
+        }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     }
@@ -482,10 +549,14 @@ export async function onRequestGet(context) {
       );
     }
 
+    const beforeMsParam = url.searchParams.get("beforeMs") || url.searchParams.get("totime");
+    const beforeMs = beforeMsParam ? Number(beforeMsParam) : null;
+
     const { recordsMap, rawDebug } = await fetchAllMessagesForDate(
       accessToken,
       cliqDomain,
-      targetDateIso
+      targetDateIso,
+      beforeMs
     );
     const matchedCount = Object.keys(recordsMap).length;
 
