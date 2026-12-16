@@ -40,10 +40,30 @@ function isFromNorris(senderObj) {
   return /^norris\b/i.test(name);
 }
 
-function extractPlainMessageText(content) {
-  if (!content) return "";
-  if (typeof content === "string") return content.trim();
-  if (typeof content === "object") {
+function cleanCliqEscapes(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\\([\\\-()*+.[\]!])/g, "$1")
+    .trim();
+}
+
+function extractPlainMessageText(content, fallbackMsg = null) {
+  if (typeof content === "string") return cleanCliqEscapes(content);
+
+  if (content && typeof content === "object") {
+    const commentCandidates = [
+      content.comment,
+      content.file && content.file.comment,
+      content.attachment && content.attachment.comment,
+      fallbackMsg && fallbackMsg.comment
+    ];
+
+    for (const c of commentCandidates) {
+      if (typeof c === "string" && c.trim()) {
+        return cleanCliqEscapes(c);
+      }
+    }
+
     const raw =
       content.text ||
       content.message ||
@@ -51,13 +71,19 @@ function extractPlainMessageText(content) {
       (content.attachment && (content.attachment.title || content.attachment.name)) ||
       (content.file && (content.file.name || content.file.title)) ||
       "";
-    return String(raw || "").trim();
+    const cleaned = cleanCliqEscapes(raw);
+    if (cleaned) return cleaned;
   }
-  return String(content).trim();
+
+  if (fallbackMsg && typeof fallbackMsg.text === "string" && fallbackMsg.text.trim()) {
+    return cleanCliqEscapes(fallbackMsg.text);
+  }
+
+  return "";
 }
 
 function resolveRoomMessageText(m) {
-  const extracted = extractPlainMessageText(m.content);
+  const extracted = extractPlainMessageText(m && m.content, m);
   if (extracted) return extracted;
   if (m && m.type && m.type !== "text") {
     return `[${String(m.type).toUpperCase()} message]`;
@@ -301,6 +327,12 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
             : { id: m.sender, name: m.sender_name || m.nname || "" };
         const fromNorris = isFromNorris(senderObj);
         const text = resolveRoomMessageText(m);
+        const comment =
+          (m.content &&
+            typeof m.content === "object" &&
+            (cleanCliqEscapes(m.content.comment) ||
+              (m.content.file && cleanCliqEscapes(m.content.file.comment)))) ||
+          "";
 
         if (samples.length < 30) {
           const contentKeys =
@@ -339,6 +371,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
           senderId,
           senderName,
           text,
+          ...(comment ? { comment } : {}),
           timeStr,
           timestamp: msgTimeMs,
           dateIso
@@ -428,7 +461,7 @@ async function fetchDirectMessagesForRange(
         const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
         if (dateIso < fromIso || dateIso > toIso) continue;
 
-        let text = extractPlainMessageText(m.content);
+        let text = extractPlainMessageText(m.content, m);
         if (!text && m.type && m.type !== "text") {
           text = `[Shared ${m.type}]`;
         }
