@@ -54,7 +54,8 @@ function extractPlainMessageText(content) {
     const raw =
       content.text ||
       content.message ||
-      (content.card && content.card.title) ||
+      (content.card && (content.card.title || content.card.text)) ||
+      (content.attachment && (content.attachment.title || content.attachment.name)) ||
       "";
     return String(raw || "").trim();
   }
@@ -171,10 +172,15 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
 async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
   const recordsMap = {};
   let beforeTimeMs = null;
+  let newestMsSeen = -Infinity;
+  let oldestMsSeen = Infinity;
+
   const rawDebug = {
     pagesFetched: 0,
     rawDataLengthTotal: 0,
     firstBatchCount: 0,
+    newestDateIso: null,
+    oldestDateIso: null,
     samples: []
   };
 
@@ -210,6 +216,8 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       const msgTimeMs = Number(m.time || 0);
       if (!msgTimeMs) continue;
       if (msgTimeMs < oldestMsInBatch) oldestMsInBatch = msgTimeMs;
+      if (msgTimeMs < oldestMsSeen) oldestMsSeen = msgTimeMs;
+      if (msgTimeMs > newestMsSeen) newestMsSeen = msgTimeMs;
 
       const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
       const text = extractPlainMessageText(m.content);
@@ -221,6 +229,8 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
           dateIso,
           timeStr,
           sender: (m.sender && m.sender.name) || "",
+          contentType: typeof m.content,
+          msgType: m.type || null,
           noise,
           textPreview: text.slice(0, 80)
         });
@@ -246,11 +256,15 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
     }
 
     if (!Number.isFinite(oldestMsInBatch)) break;
-    const oldestDateIso = toManilaDateParts(oldestMsInBatch).dateIso;
-
-    if (oldestDateIso < targetDateIso) break;
     if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
     beforeTimeMs = oldestMsInBatch - 1;
+  }
+
+  if (Number.isFinite(newestMsSeen)) {
+    rawDebug.newestDateIso = toManilaDateParts(newestMsSeen).dateIso;
+  }
+  if (Number.isFinite(oldestMsSeen)) {
+    rawDebug.oldestDateIso = toManilaDateParts(oldestMsSeen).dateIso;
   }
 
   return { recordsMap, rawDebug };
