@@ -30,26 +30,9 @@ function toManilaDateParts(ms) {
   return { dateIso, timeStr, weekdayName };
 }
 
-function manilaStartOfDayMs(dateIso) {
-  // dateIso is YYYY-MM-DD; Asia/Manila is UTC+08:00 (no DST)
-  return Date.parse(`${dateIso}T00:00:00+08:00`);
-}
-
-function isRoomNoiseMessage(text) {
-  const t = String(text || "").trim();
-  if (!t) return true;
-  if (/(\{@participants\}|@all)\s+(\{@available\}|@available)/i.test(t) && /CHECK-IN\s*\|/i.test(t)) {
-    return true;
-  }
-  if (
-    /^https?:\/\/\S+\.(gif|webp|mp4)(\?\S*)?$/i.test(t) ||
-    /^https?:\/\/(media\d*\.)?(giphy\.com|tenor\.com)\/\S+$/i.test(t)
-  ) {
-    return true;
-  }
-  if (/^(clocking\s*(in|out)[,.\s!-]*)?(good\s*)?morning[.!]*$/i.test(t)) return true;
-  if (/^clocking\s*(in|out)[.!]*$/i.test(t)) return true;
-  return false;
+function isFromNorris(senderObj) {
+  const name = String((senderObj && senderObj.name) || "").trim();
+  return /^norris\b/i.test(name);
 }
 
 function extractPlainMessageText(content) {
@@ -61,10 +44,26 @@ function extractPlainMessageText(content) {
       content.message ||
       (content.card && (content.card.title || content.card.text)) ||
       (content.attachment && (content.attachment.title || content.attachment.name)) ||
+      (content.file && (content.file.name || content.file.title)) ||
       "";
     return String(raw || "").trim();
   }
   return String(content).trim();
+}
+
+function resolveRoomMessageText(m) {
+  const extracted = extractPlainMessageText(m.content);
+  if (extracted) return extracted;
+  if (m && m.type && m.type !== "text") {
+    return `[${String(m.type).toUpperCase()} message]`;
+  }
+  if (m && m.content && typeof m.content === "object") {
+    const keys = Object.keys(m.content);
+    if (keys.length > 0) {
+      return `[${keys.join(", ")}]`;
+    }
+  }
+  return "[Empty message]";
 }
 
 async function getZohoAccessToken(env) {
@@ -177,13 +176,13 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
 /**
  * Shared pagination helper for Zoho Cliq chat history (/api/v2/chats/:id/messages).
  * Bounds pages per request to prevent Cloudflare Worker Error 1102 while returning
- * nextBeforeTimeMs when more older history may exist before stopBeforeMs.
+ * nextBeforeTimeMs when more older history may exist.
  */
 async function paginateChatMessages(
   accessToken,
   cliqDomain,
   chatId,
-  { initialBeforeMs = null, maxPages = 3, stopBeforeMs = null, onBatch }
+  { initialBeforeMs = null, maxPages = 3, onBatch }
 ) {
   let beforeTimeMs =
     Number.isFinite(Number(initialBeforeMs)) && Number(initialBeforeMs) > 0
@@ -242,12 +241,6 @@ async function paginateChatMessages(
     if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
 
     const candidateBeforeMs = oldestMsInBatch - 1;
-    const reachedStartBoundary =
-      Number.isFinite(Number(stopBeforeMs)) && oldestMsInBatch < Number(stopBeforeMs);
-
-    if (reachedStartBoundary) {
-      break;
-    }
 
     if (page === maxPages - 1) {
       hasMore = true;
@@ -271,14 +264,13 @@ async function paginateChatMessages(
 
 async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, initialBeforeMs = null) {
   const recordsMap = {};
-  const targetStartMs = manilaStartOfDayMs(targetDateIso);
   let targetDateRawCount = 0;
+  let skippedNorrisCount = 0;
   const samples = [];
 
   const pageMeta = await paginateChatMessages(accessToken, cliqDomain, TARGET_CHAT_ID, {
     initialBeforeMs,
     maxPages: 3,
-    stopBeforeMs: targetStartMs,
     onBatch: (messages) => {
       for (const m of messages) {
         const msgTimeMs = Number(m.time || 0);
@@ -288,10 +280,11 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
         if (dateIso !== targetDateIso) continue;
 
         targetDateRawCount++;
-        const text = extractPlainMessageText(m.content);
-        const noise = isRoomNoiseMessage(text);
+        const senderObj = m.sender || {};
+        const fromNorris = isFromNorris(senderObj);
+        const text = resolveRoomMessageText(m);
 
-        if (samples.length < 5) {
+        if (samples.length < 10) {
           const contentKeys =
             m.content && typeof m.content === "object" ? Object.keys(m.content) : [];
           let contentSnippet = "";
@@ -303,19 +296,21 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
             rawTime: m.time,
             dateIso,
             timeStr,
-            sender: (m.sender && m.sender.name) || "",
+            sender: senderObj.name || "",
+            skippedNorris: fromNorris,
             contentType: typeof m.content,
             contentKeys,
             msgType: m.type || null,
-            noise,
             textPreview: text.slice(0, 80),
             contentSnippet
           });
         }
 
-        if (noise) continue;
+        if (fromNorris) {
+          skippedNorrisCount++;
+          continue;
+        }
 
-        const senderObj = m.sender || {};
         const senderId = String(senderObj.id || "unknown").split("_")[0].trim();
         const senderName = String(senderObj.name || "Unknown VA").trim();
         const rawMsgId = String(m.id || msgTimeMs).trim();
@@ -340,6 +335,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
     newestDateIso: pageMeta.newestDateIso,
     oldestDateIso: pageMeta.oldestDateIso,
     targetDateRawCount,
+    skippedNorrisCount,
     hasMore: pageMeta.hasMore,
     nextBeforeTimeMs: pageMeta.nextBeforeTimeMs,
     samples
@@ -392,12 +388,10 @@ async function fetchDirectMessagesForRange(
   initialBeforeMs = null
 ) {
   const byDate = {};
-  const fromStartMs = manilaStartOfDayMs(fromIso);
 
   const pageMeta = await paginateChatMessages(accessToken, cliqDomain, chid, {
     initialBeforeMs,
     maxPages: 4,
-    stopBeforeMs: fromStartMs,
     onBatch: (messages) => {
       for (const m of messages) {
         const msgTimeMs = Number(m.time || 0);
@@ -414,7 +408,7 @@ async function fetchDirectMessagesForRange(
 
         const senderObj = m.sender || {};
         const senderName = String(senderObj.name || vaFullName || "Sender").trim();
-        const senderLabel = /^norris\b/i.test(senderName) ? "Norris (TL)" : senderName;
+        const senderLabel = isFromNorris(senderObj) ? "Norris (TL)" : senderName;
 
         if (!byDate[dateIso]) byDate[dateIso] = [];
         byDate[dateIso].push({
