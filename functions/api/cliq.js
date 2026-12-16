@@ -3,11 +3,6 @@ const FB_BASE =
   "https://lva-dashboards-default-rtdb.asia-southeast1.firebasedatabase.app/kitsuneDashboard/siteData";
 const FB_INBOX_BASE = `${FB_BASE}/cliqRoomInbox`;
 
-const MONTH_NAMES = [
-  "January", "February", "March", "April", "May", "June",
-  "July", "August", "September", "October", "November", "December"
-];
-
 let cachedMemoryToken = null;
 let cachedMemoryExpiresAt = 0;
 
@@ -68,14 +63,12 @@ function extractPlainMessageText(content) {
 
 async function getZohoAccessToken(env) {
   const now = Date.now();
-  const safetyBufferMs = 10 * 60 * 1000; // Refresh 10 min before 60-min expiry
+  const safetyBufferMs = 10 * 60 * 1000;
 
-  // 1. Fast in-isolate memory cache
   if (cachedMemoryToken && now < cachedMemoryExpiresAt - safetyBufferMs) {
     return cachedMemoryToken;
   }
 
-  // 2. Shared Firebase cache across all Cloudflare edge isolates
   try {
     const cacheResp = await fetch(`${FB_BASE}/zohoTokenCache.json`);
     if (cacheResp.ok) {
@@ -88,7 +81,6 @@ async function getZohoAccessToken(env) {
     }
   } catch (_) {}
 
-  // 3. Only hit Zoho OAuth endpoint when no valid cached token exists
   const clientId = String(env.ZOHO_CLIENT_ID || "").trim();
   const clientSecret = String(env.ZOHO_CLIENT_SECRET || "").trim();
   const refreshToken = String(env.ZOHO_REFRESH_TOKEN || "").trim();
@@ -176,12 +168,15 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
   return raw ? JSON.parse(raw) : { ok: true };
 }
 
-/**
- * Fetches all room messages for a single targetDateIso (used by hubstaff.html)
- */
 async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
   const recordsMap = {};
   let beforeTimeMs = null;
+  const rawDebug = {
+    pagesFetched: 0,
+    rawDataLengthTotal: 0,
+    firstBatchCount: 0,
+    samples: []
+  };
 
   for (let page = 0; page < 25; page++) {
     const url = new URL(`${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/messages`);
@@ -203,7 +198,10 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       throw new Error(`Zoho Cliq API error (${resp.status}): ${JSON.stringify(payload)}`);
     }
 
+    rawDebug.pagesFetched++;
     const messages = Array.isArray(payload.data) ? payload.data : [];
+    if (page === 0) rawDebug.firstBatchCount = messages.length;
+    rawDebug.rawDataLengthTotal += messages.length;
     if (!messages.length) break;
 
     let oldestMsInBatch = Infinity;
@@ -214,10 +212,22 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
       if (msgTimeMs < oldestMsInBatch) oldestMsInBatch = msgTimeMs;
 
       const { dateIso, timeStr } = toManilaDateParts(msgTimeMs);
-      if (dateIso !== targetDateIso) continue;
-
       const text = extractPlainMessageText(m.content);
-      if (isRoomNoiseMessage(text)) continue;
+      const noise = isRoomNoiseMessage(text);
+
+      if (rawDebug.samples.length < 5) {
+        rawDebug.samples.push({
+          rawTime: m.time,
+          dateIso,
+          timeStr,
+          sender: (m.sender && m.sender.name) || "",
+          noise,
+          textPreview: text.slice(0, 80)
+        });
+      }
+
+      if (dateIso !== targetDateIso) continue;
+      if (noise) continue;
 
       const senderObj = m.sender || {};
       const senderId = String(senderObj.id || "unknown").split("_")[0].trim();
@@ -243,12 +253,9 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
     beforeTimeMs = oldestMsInBatch - 1;
   }
 
-  return recordsMap;
+  return { recordsMap, rawDebug };
 }
 
-/**
- * Lists recent 1:1 DM chats from Zoho Cliq to auto-link VAs who don't have a cliqUrl yet
- */
 async function listRecentDirectChats(accessToken, cliqDomain) {
   const url = new URL(`${cliqDomain}/api/v2/chats`);
   url.searchParams.set("limit", "100");
@@ -283,9 +290,6 @@ async function listRecentDirectChats(accessToken, cliqDomain) {
     }));
 }
 
-/**
- * Fetches 1:1 DM messages for a specific VA chat ID across [fromIso, toIso] (Asia/Manila)
- */
 async function fetchDirectMessagesForRange(accessToken, cliqDomain, chid, vaFullName, fromIso, toIso) {
   const byDate = {};
   let beforeTimeMs = null;
@@ -360,10 +364,6 @@ async function fetchDirectMessagesForRange(accessToken, cliqDomain, chid, vaFull
   return sortedByDate;
 }
 
-/**
- * Summarizes a batch of VA DM transcripts directly using Cloudflare Workers AI
- * (Zero regional blocks, zero external API keys required)
- */
 async function summarizeDmTranscriptWithWorkersAi(env, transcriptText) {
   if (!env.AI) {
     throw new Error(
@@ -414,7 +414,6 @@ export async function onRequestGet(context) {
       .replace(/\/+$/, "");
     const accessToken = await getZohoAccessToken(env);
 
-    // Action A: List 1:1 DM chats to auto-link VA Dossiers
     if (action === "list_dm_chats") {
       const chats = await listRecentDirectChats(accessToken, cliqDomain);
       return new Response(
@@ -423,7 +422,6 @@ export async function onRequestGet(context) {
       );
     }
 
-    // Action B: Fetch 1:1 DM messages for one VA over [from, to]
     if (action === "dm_messages") {
       const chid = String(url.searchParams.get("chid") || "").trim();
       const fromIso = String(url.searchParams.get("from") || "").trim();
@@ -455,7 +453,6 @@ export async function onRequestGet(context) {
       );
     }
 
-    // Default Action: Fetch Room Reports for ?date=YYYY-MM-DD (hubstaff.html)
     const targetDateIso = String(url.searchParams.get("date") || "").trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDateIso)) {
       return new Response(
@@ -464,7 +461,11 @@ export async function onRequestGet(context) {
       );
     }
 
-    const recordsMap = await fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso);
+    const { recordsMap, rawDebug } = await fetchAllMessagesForDate(
+      accessToken,
+      cliqDomain,
+      targetDateIso
+    );
     const matchedCount = Object.keys(recordsMap).length;
 
     recordsMap._lastFetchMeta = {
@@ -493,7 +494,8 @@ export async function onRequestGet(context) {
         ok: true,
         dateIso: targetDateIso,
         matchedCount,
-        records: recordsMap
+        records: recordsMap,
+        rawDebug
       }),
       { status: 200, headers: { "Content-Type": "application/json" } }
     );
@@ -510,7 +512,6 @@ export async function onRequestPost(context) {
   try {
     const body = await request.json().catch(() => ({}));
 
-    // Action: Summarize a batch transcript via Cloudflare Workers AI (for va-detail.html DM Batch Sync)
     if (body && body.action === "summarize_dm_batch") {
       const transcript = String(body.transcript || "").trim();
       if (!transcript) {
@@ -531,7 +532,6 @@ export async function onRequestPost(context) {
       .replace(/\/+$/, "");
     const accessToken = await getZohoAccessToken(env);
 
-    // Mode 1: Direct text passed from posts.html ("Post Day to Cliq")
     if (body && typeof body.rawText === "string" && body.rawText.trim()) {
       const formatted = formatCliqBroadcastText(body.rawText);
       const result = await postMessageToCliqChat(accessToken, cliqDomain, formatted);
@@ -541,7 +541,6 @@ export async function onRequestPost(context) {
       );
     }
 
-    // Mode 2: Scheduled 5:00 AM Manila Cron — reads sodTemplates & auto-schedule toggle from Firebase
     const { dateIso, weekdayName } = toManilaDateParts(Date.now());
     const siteResp = await fetch(`${FB_BASE}.json`);
     const siteData = (await siteResp.json()) || {};
