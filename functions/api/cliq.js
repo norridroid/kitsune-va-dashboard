@@ -30,6 +30,11 @@ function toManilaDateParts(ms) {
   return { dateIso, timeStr, weekdayName };
 }
 
+function manilaStartOfDayMs(dateIso) {
+  // dateIso is YYYY-MM-DD; Asia/Manila is UTC+08:00 (no DST)
+  return Date.parse(`${dateIso}T00:00:00+08:00`);
+}
+
 function isFromNorris(senderObj) {
   const name = String((senderObj && senderObj.name) || "").trim();
   return /^norris\b/i.test(name);
@@ -175,14 +180,13 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
 
 /**
  * Shared pagination helper for Zoho Cliq chat history (/api/v2/chats/:id/messages).
- * Bounds pages per request to prevent Cloudflare Worker Error 1102 while returning
- * nextBeforeTimeMs when more older history may exist.
+ * Paginates backward through history until stopBeforeMs is reached or maxPages ceiling is hit.
  */
 async function paginateChatMessages(
   accessToken,
   cliqDomain,
   chatId,
-  { initialBeforeMs = null, maxPages = 3, onBatch }
+  { initialBeforeMs = null, maxPages = 50, stopBeforeMs = null, onBatch }
 ) {
   let beforeTimeMs =
     Number.isFinite(Number(initialBeforeMs)) && Number(initialBeforeMs) > 0
@@ -224,11 +228,13 @@ async function paginateChatMessages(
     if (!messages.length) break;
 
     let oldestMsInBatch = Infinity;
+    let newestMsInBatch = -Infinity;
 
     for (const m of messages) {
       const msgTimeMs = Number(m.time || 0);
       if (!msgTimeMs) continue;
       if (msgTimeMs < oldestMsInBatch) oldestMsInBatch = msgTimeMs;
+      if (msgTimeMs > newestMsInBatch) newestMsInBatch = msgTimeMs;
       if (msgTimeMs < oldestMsSeen) oldestMsSeen = msgTimeMs;
       if (msgTimeMs > newestMsSeen) newestMsSeen = msgTimeMs;
     }
@@ -241,6 +247,16 @@ async function paginateChatMessages(
     if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
 
     const candidateBeforeMs = oldestMsInBatch - 1;
+
+    // Only stop when the entire batch is already earlier than stopBeforeMs
+    const entireBatchBeforeStart =
+      Number.isFinite(Number(stopBeforeMs)) &&
+      Number.isFinite(newestMsInBatch) &&
+      newestMsInBatch < Number(stopBeforeMs);
+
+    if (entireBatchBeforeStart) {
+      break;
+    }
 
     if (page === maxPages - 1) {
       hasMore = true;
@@ -264,13 +280,15 @@ async function paginateChatMessages(
 
 async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, initialBeforeMs = null) {
   const recordsMap = {};
+  const targetStartMs = manilaStartOfDayMs(targetDateIso);
   let targetDateRawCount = 0;
   let skippedNorrisCount = 0;
   const samples = [];
 
   const pageMeta = await paginateChatMessages(accessToken, cliqDomain, TARGET_CHAT_ID, {
     initialBeforeMs,
-    maxPages: 3,
+    maxPages: 50,
+    stopBeforeMs: targetStartMs,
     onBatch: (messages) => {
       for (const m of messages) {
         const msgTimeMs = Number(m.time || 0);
@@ -328,6 +346,12 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
     }
   });
 
+  const uniqueSenders = new Set(
+    Object.values(recordsMap)
+      .filter((r) => r && r.senderName)
+      .map((r) => r.senderName)
+  );
+
   const rawDebug = {
     pagesFetched: pageMeta.pagesFetched,
     rawDataLengthTotal: pageMeta.rawDataLengthTotal,
@@ -336,6 +360,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
     oldestDateIso: pageMeta.oldestDateIso,
     targetDateRawCount,
     skippedNorrisCount,
+    uniqueSendersCount: uniqueSenders.size,
     hasMore: pageMeta.hasMore,
     nextBeforeTimeMs: pageMeta.nextBeforeTimeMs,
     samples
@@ -388,10 +413,12 @@ async function fetchDirectMessagesForRange(
   initialBeforeMs = null
 ) {
   const byDate = {};
+  const fromStartMs = manilaStartOfDayMs(fromIso);
 
   const pageMeta = await paginateChatMessages(accessToken, cliqDomain, chid, {
     initialBeforeMs,
-    maxPages: 4,
+    maxPages: 50,
+    stopBeforeMs: fromStartMs,
     onBatch: (messages) => {
       for (const m of messages) {
         const msgTimeMs = Number(m.time || 0);
