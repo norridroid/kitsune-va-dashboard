@@ -30,6 +30,11 @@ function toManilaDateParts(ms) {
   return { dateIso, timeStr, weekdayName };
 }
 
+function manilaStartOfDayMs(dateIso) {
+  // dateIso is YYYY-MM-DD; Asia/Manila is UTC+08:00 (no DST)
+  return Date.parse(`${dateIso}T00:00:00+08:00`);
+}
+
 function isRoomNoiseMessage(text) {
   const t = String(text || "").trim();
   if (!t) return true;
@@ -174,6 +179,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
   let beforeTimeMs = null;
   let newestMsSeen = -Infinity;
   let oldestMsSeen = Infinity;
+  const targetStartMs = manilaStartOfDayMs(targetDateIso);
 
   const rawDebug = {
     pagesFetched: 0,
@@ -184,7 +190,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
     samples: []
   };
 
-  for (let page = 0; page < 25; page++) {
+  for (let page = 0; page < 3; page++) {
     const url = new URL(`${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/messages`);
     url.searchParams.set("limit", "100");
     if (beforeTimeMs) {
@@ -256,6 +262,7 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso) {
     }
 
     if (!Number.isFinite(oldestMsInBatch)) break;
+    if (Number.isFinite(targetStartMs) && oldestMsInBatch < targetStartMs) break;
     if (beforeTimeMs && oldestMsInBatch >= beforeTimeMs) break;
     beforeTimeMs = oldestMsInBatch - 1;
   }
