@@ -377,26 +377,28 @@ function resolveTabEntryByCliqSender(senderId, senderName) {
         matchedBy: "name"
       };
     }
+
+    const cleanSender = String(senderName).trim().toLowerCase();
+    const partialKey = Object.keys(selectedTabData).find((k) => {
+      const t = selectedTabData[k] || {};
+      const fn = String(t.fullName || "").trim().toLowerCase();
+      const tn = String(t.tabName || "").trim().toLowerCase();
+      return (
+        (cleanSender && fn.startsWith(cleanSender + " ")) ||
+        (cleanSender && tn.startsWith(cleanSender + " ")) ||
+        (cleanSender && fn.includes(cleanSender))
+      );
+    });
+    if (partialKey && selectedTabData[partialKey]) {
+      return {
+        tabKey: partialKey,
+        tabObj: selectedTabData[partialKey],
+        matchedBy: "name"
+      };
+    }
   }
 
   return null;
-}
-
-function isCliqNoiseMessage(text) {
-  const t = String(text || "").trim();
-  if (!t) return true;
-  if (/(\{@participants\}|@all)\s+(\{@available\}|@available)/i.test(t) && /CHECK-IN\s*\|/i.test(t)) {
-    return true;
-  }
-  if (
-    /^https?:\/\/\S+\.(gif|webp|mp4)(\?\S*)?$/i.test(t) ||
-    /^https?:\/\/(media\d*\.)?(giphy\.com|tenor\.com)\/\S+$/i.test(t)
-  ) {
-    return true;
-  }
-  if (/^(clocking\s*(in|out)[,.\s!-]*)?(good\s*)?morning[.!]*$/i.test(t)) return true;
-  if (/^clocking\s*(in|out)[.!]*$/i.test(t)) return true;
-  return false;
 }
 
 function normalizeForVerbatimCompare(str) {
@@ -605,7 +607,7 @@ function updateCliqRoomBadgeCount() {
   const iso = parseFlexibleDateToIso(selectedDate);
   const dayBucket = getDayCliqInboxBucket(iso);
   const rawMsgs = Object.entries(dayBucket)
-    .filter(([k, m]) => k !== "_lastFetchMeta" && m && !isCliqNoiseMessage(m.text))
+    .filter(([k, m]) => k !== "_lastFetchMeta" && m && typeof m === "object")
     .map(([, m]) => m);
 
   if (rawMsgs.length > 0) {
@@ -620,23 +622,24 @@ function buildCliqPreviewItemsFromInbox(overrideDayBucket = null) {
   const iso = parseFlexibleDateToIso(selectedDate);
   const dayBucket = overrideDayBucket || getDayCliqInboxBucket(iso);
   const msgs = Object.entries(dayBucket)
-    .filter(([k, m]) => k !== "_lastFetchMeta" && m && !isCliqNoiseMessage(m.text))
+    .filter(([k, m]) => k !== "_lastFetchMeta" && m && typeof m === "object")
     .map(([msgKey, m]) => ({ msgKey, ...(m || {}) }))
     .sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
 
   const grouped = new Map();
   msgs.forEach((m, idx) => {
     const resolved = resolveTabEntryByCliqSender(m.senderId, m.senderName);
+    const cleanUid = String(m.senderId || "").split("_")[0].trim();
     const groupKey = resolved
       ? `tab__${resolved.tabKey}`
-      : m.senderId
-      ? `uid__${m.senderId}`
+      : cleanUid && cleanUid !== "unknown"
+      ? `uid__${cleanUid}`
       : `name__${m.senderName || idx}`;
 
     if (!grouped.has(groupKey)) {
       grouped.set(groupKey, {
         id: groupKey,
-        senderId: String(m.senderId || "").split("_")[0].trim(),
+        senderId: cleanUid,
         senderName: m.senderName || "Unknown Sender",
         tabKey: resolved ? resolved.tabKey : "",
         matchedBy: resolved ? resolved.matchedBy : "unmatched",
@@ -647,8 +650,13 @@ function buildCliqPreviewItemsFromInbox(overrideDayBucket = null) {
 
     const bucket = grouped.get(groupKey);
     const timePrefix = m.timeStr ? `[${m.timeStr}] ` : "";
+    const resolvedText =
+      (m.content && typeof m.content === "object" && String(m.content.comment || "").trim()) ||
+      String(m.comment || "").trim() ||
+      String(m.text || "").trim();
+
     bucket.rawMessages.push({
-      rawText: String(m.text || "").trim(),
+      rawText: resolvedText,
       timePrefix
     });
     bucket.msgKeys.push(m.msgKey);
