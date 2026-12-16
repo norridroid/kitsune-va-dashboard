@@ -62,13 +62,13 @@ function sanitizeKey(str) {
 /**
  * Exchanges Hubstaff Personal Access Token (refresh_token) for an access_token.
  * Persists both the short-lived access_token and rotated refresh_token in Firebase
- * so token rotation never breaks future requests.
+ * so token rotation stays valid across edge isolates, with forceRefresh support on 401.
  */
-async function getHubstaffAccessToken(env) {
+async function getHubstaffAccessToken(env, forceRefresh = false) {
   const now = Date.now();
   const bufferMs = 5 * 60 * 1000;
 
-  if (memAccessToken && now < memExpiresAt - bufferMs) {
+  if (!forceRefresh && memAccessToken && now < memExpiresAt - bufferMs) {
     return memAccessToken;
   }
 
@@ -77,7 +77,12 @@ async function getHubstaffAccessToken(env) {
     const cacheResp = await fetch(`${FB_SITE_BASE}/hubstaffTokenCache.json`);
     if (cacheResp.ok) {
       cached = await cacheResp.json();
-      if (cached && cached.access_token && now < Number(cached.expiresAt || 0) - bufferMs) {
+      if (
+        !forceRefresh &&
+        cached &&
+        cached.access_token &&
+        now < Number(cached.expiresAt || 0) - bufferMs
+      ) {
         memAccessToken = cached.access_token;
         memExpiresAt = Number(cached.expiresAt);
         return memAccessToken;
@@ -139,35 +144,49 @@ async function getHubstaffAccessToken(env) {
   return memAccessToken;
 }
 
-async function fetchHubstaffJson(accessToken, pathWithQuery, options = {}) {
+async function fetchHubstaffJson(accessToken, pathWithQuery, options = {}, env = null) {
   const url = pathWithQuery.startsWith("http")
     ? pathWithQuery
     : `https://api.hubstaff.com${pathWithQuery}`;
 
-  const headers = {
-    Authorization: `Bearer ${accessToken}`,
-    Accept: "application/json",
-    ...(options.headers || {})
+  const doRequest = async (token) => {
+    const resp = await fetch(url, {
+      method: options.method || "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        ...(options.headers || {})
+      },
+      body: options.body || undefined
+    });
+    const payload = await resp.json().catch(() => ({}));
+    return { resp, payload };
   };
 
-  const resp = await fetch(url, {
-    method: options.method || "GET",
-    headers,
-    body: options.body || undefined
-  });
+  let { resp, payload } = await doRequest(accessToken);
 
-  const payload = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && env) {
+    memAccessToken = null;
+    memExpiresAt = 0;
+    const freshToken = await getHubstaffAccessToken(env, true);
+    ({ resp, payload } = await doRequest(freshToken));
+  }
+
   if (!resp.ok) {
-    throw new Error(`Hubstaff API ${resp.status} on ${pathWithQuery}: ${JSON.stringify(payload)}`);
+    const err = new Error(`Hubstaff API ${resp.status} on ${pathWithQuery}: ${JSON.stringify(payload)}`);
+    err.status = resp.status;
+    throw err;
   }
   return payload;
 }
 
-async function getTeamUserIdSet(accessToken) {
+async function getTeamUserIdSet(accessToken, env) {
   try {
     const data = await fetchHubstaffJson(
       accessToken,
-      `/v2/teams/${TEAM_ID}/members?page_limit=200`
+      `/v2/teams/${TEAM_ID}/members?page_limit=200`,
+      {},
+      env
     );
     const members = Array.isArray(data.members)
       ? data.members
@@ -187,27 +206,80 @@ async function getTeamUserIdSet(accessToken) {
 }
 
 /**
- * Pulls 7-day work sessions (activities) for Organization 700726 in Asia/Manila
+ * Pulls 7-day Work Sessions for Organization 700726 in Asia/Manila, merging
+ * completed /activities chunks with live /last_activities heartbeats (including
+ * newly clocked-in VAs who haven't flushed their first 10-minute block yet).
  */
-async function sync7DayWorkSessions(accessToken) {
+async function sync7DayWorkSessions(accessToken, env) {
   const now = new Date();
-  const todayManila = toManilaParts(now.getTime()).dateIso;
+  const nowMs = now.getTime();
+  const todayParts = toManilaParts(nowMs);
+  const todayManila = todayParts.dateIso;
+
   const startObj = new Date(`${todayManila}T00:00:00+08:00`);
   startObj.setDate(startObj.getDate() - 6);
   const startIsoDate = toManilaParts(startObj.getTime()).dateIso;
 
   const startUtc = `${startIsoDate}T00:00:00+08:00`;
-  const stopUtc = `${todayManila}T23:59:59+08:00`;
+  const stopUtc = now.toISOString();
   const dateRangeLabel = `${startIsoDate} to ${todayManila}`;
 
-  const teamUserIds = await getTeamUserIdSet(accessToken);
+  const [teamUserIds, liveHeartbeatPayload] = await Promise.all([
+    getTeamUserIdSet(accessToken, env),
+    fetchHubstaffJson(
+      accessToken,
+      `/v2/organizations/${ORG_ID}/last_activities?include=users,projects,tasks&page_limit=200`,
+      {},
+      env
+    ).catch(() => ({ last_activities: [], users: [], projects: [], tasks: [] }))
+  ]);
 
   const usersById = new Map();
   const projectsById = new Map();
   const tasksById = new Map();
-  const allActivities = [];
+  const onlineByUserId = new Map();
 
+  (liveHeartbeatPayload.users || []).forEach((u) => {
+    usersById.set(Number(u.id), String(u.name || u.email || `User ${u.id}`).trim());
+  });
+  (liveHeartbeatPayload.projects || []).forEach((p) => {
+    projectsById.set(Number(p.id), String(p.name || `Project ${p.id}`).trim());
+  });
+  (liveHeartbeatPayload.tasks || []).forEach((t) => {
+    tasksById.set(Number(t.id), String(t.summary || t.name || "").trim());
+  });
+
+  (liveHeartbeatPayload.last_activities || []).forEach((la) => {
+    const uid = Number(la.user_id);
+    if (teamUserIds && !teamUserIds.has(uid)) return;
+
+    const lastMs = la.last_client_activity ? new Date(la.last_client_activity).getTime() : 0;
+    const isRecentToday = lastMs > 0 && toManilaParts(lastMs).dateIso === todayManila;
+    const isOnline = Boolean(la.online) && lastMs > 0 && nowMs - lastMs <= 30 * 60 * 1000;
+
+    if (isOnline || isRecentToday) {
+      const startCandidateMs = la.starts_at
+        ? new Date(la.starts_at).getTime()
+        : la.last_slot_starts_at
+        ? new Date(la.last_slot_starts_at).getTime()
+        : 0;
+
+      onlineByUserId.set(uid, {
+        userId: uid,
+        isOnline,
+        startMs: startCandidateMs,
+        lastClientMs: lastMs,
+        trackedSec: Number(la.tracked) || 0,
+        overallSec: Number(la.overall) || 0,
+        projectId: Number(la.project_id) || 0,
+        taskId: Number(la.task_id) || 0
+      });
+    }
+  });
+
+  const allActivities = [];
   let pageStartId = null;
+
   for (let page = 0; page < 30; page++) {
     const url = new URL(`https://api.hubstaff.com/v2/organizations/${ORG_ID}/activities`);
     url.searchParams.set("time_slot[start]", startUtc);
@@ -218,7 +290,7 @@ async function sync7DayWorkSessions(accessToken) {
       url.searchParams.set("page_start_id", String(pageStartId));
     }
 
-    const payload = await fetchHubstaffJson(accessToken, url.toString());
+    const payload = await fetchHubstaffJson(accessToken, url.toString(), {}, env);
 
     (payload.users || []).forEach((u) => {
       usersById.set(Number(u.id), String(u.name || u.email || `User ${u.id}`).trim());
@@ -268,6 +340,7 @@ async function sync7DayWorkSessions(accessToken) {
     if (!groupedByMemberDay.has(groupKey)) {
       groupedByMemberDay.set(groupKey, {
         key: groupKey,
+        userId,
         date: startInfo.dateLabel,
         dateIso: startInfo.dateIso,
         member: memberName,
@@ -278,6 +351,7 @@ async function sync7DayWorkSessions(accessToken) {
         stopped: endInfo.timeStr,
         totalSeconds: 0,
         weightedActSum: 0,
+        isOnline: false,
         rawSlots: []
       });
     }
@@ -307,6 +381,93 @@ async function sync7DayWorkSessions(accessToken) {
       overallSec,
       actRatio
     });
+  }
+
+  // Merge live heartbeats for BOTH existing rows AND newly clocked-in VAs who had 0 /activities blocks yet
+  for (const [uid, hb] of onlineByUserId.entries()) {
+    const memberName = usersById.get(uid) || `User ${uid}`;
+    const projectName = projectsById.get(hb.projectId) || "Client Work";
+    const todoName = hb.taskId ? tasksById.get(hb.taskId) || "" : "";
+    const groupKey = sanitizeKey(`${todayParts.dateLabel}__${memberName}`);
+
+    if (!groupedByMemberDay.has(groupKey)) {
+      const todayMidnightMs = new Date(`${todayManila}T00:00:00+08:00`).getTime();
+      const inferredStartMs =
+        hb.startMs && hb.startMs >= todayMidnightMs && hb.startMs <= hb.lastClientMs
+          ? hb.startMs
+          : hb.trackedSec > 0
+          ? Math.max(todayMidnightMs, hb.lastClientMs - hb.trackedSec * 1000)
+          : Math.max(todayMidnightMs, hb.lastClientMs - 10 * 60 * 1000);
+
+      const startInfo = toManilaParts(inferredStartMs);
+      const stopInfo = toManilaParts(hb.lastClientMs);
+      const durSec = Math.max(60, Math.round((hb.lastClientMs - inferredStartMs) / 1000));
+      const actPct =
+        hb.trackedSec > 0 && hb.overallSec > 0
+          ? Math.min(100, Math.round((hb.overallSec / hb.trackedSec) * 100))
+          : 0;
+
+      groupedByMemberDay.set(groupKey, {
+        key: groupKey,
+        userId: uid,
+        date: todayParts.dateLabel,
+        dateIso: todayManila,
+        member: memberName,
+        projects: [projectName],
+        firstStartMs: inferredStartMs,
+        started: startInfo.timeStr,
+        lastStopMs: hb.lastClientMs,
+        stopped: stopInfo.timeStr,
+        totalSeconds: durSec,
+        weightedActSum: durSec * actPct,
+        isOnline: hb.isOnline,
+        rawSlots: [
+          {
+            project: projectName,
+            todo: todoName,
+            startMs: inferredStartMs,
+            endMs: hb.lastClientMs,
+            started: startInfo.timeStr,
+            stopped: stopInfo.timeStr,
+            trackedSec: durSec,
+            overallSec: Math.round((durSec * actPct) / 100),
+            actRatio: actPct
+          }
+        ]
+      });
+      continue;
+    }
+
+    const rec = groupedByMemberDay.get(groupKey);
+    if (hb.isOnline) rec.isOnline = true;
+    if (projectName && !rec.projects.includes(projectName)) rec.projects.push(projectName);
+
+    // Extend up to actual lastClientMs heartbeat (never inflating beyond lastClientMs)
+    if (hb.lastClientMs > rec.lastStopMs + 15 * 1000) {
+      const gapSec = Math.round((hb.lastClientMs - rec.lastStopMs) / 1000);
+      if (gapSec > 0 && gapSec <= 12 * 3600) {
+        const avgActRatio =
+          rec.totalSeconds > 0 ? Math.min(100, Math.round(rec.weightedActSum / rec.totalSeconds)) : 0;
+        const startGapInfo = toManilaParts(rec.lastStopMs);
+        const endGapInfo = toManilaParts(hb.lastClientMs);
+
+        rec.lastStopMs = hb.lastClientMs;
+        rec.stopped = endGapInfo.timeStr;
+        rec.totalSeconds += gapSec;
+        rec.weightedActSum += gapSec * avgActRatio;
+        rec.rawSlots.push({
+          project: projectName,
+          todo: todoName,
+          startMs: hb.lastClientMs - gapSec * 1000,
+          endMs: hb.lastClientMs,
+          started: startGapInfo.timeStr,
+          stopped: endGapInfo.timeStr,
+          trackedSec: gapSec,
+          overallSec: Math.round((gapSec * avgActRatio) / 100),
+          actRatio: avgActRatio
+        });
+      }
+    }
   }
 
   const rows = Array.from(groupedByMemberDay.values()).map((r) => {
@@ -345,6 +506,7 @@ async function sync7DayWorkSessions(accessToken) {
       date: r.date,
       dateIso: r.dateIso,
       member: r.member,
+      isOnline: Boolean(r.isOnline),
       projectLabel: r.projects.join(", ") || "Client Work",
       started: r.started,
       stopped: r.stopped,
@@ -381,7 +543,7 @@ async function sync7DayWorkSessions(accessToken) {
 /**
  * Helper to fetch all pages of Time Off Requests for a specific status ("submitted" | "approved" | "denied")
  */
-async function fetchTimeOffByStatus(accessToken, statusFilter, maxPages = 10) {
+async function fetchTimeOffByStatus(accessToken, statusFilter, maxPages = 10, env = null) {
   const usersById = new Map();
   const policiesById = new Map();
   const items = [];
@@ -398,7 +560,7 @@ async function fetchTimeOffByStatus(accessToken, statusFilter, maxPages = 10) {
       url.searchParams.set("page_start_id", String(pageStartId));
     }
 
-    const payload = await fetchHubstaffJson(accessToken, url.toString());
+    const payload = await fetchHubstaffJson(accessToken, url.toString(), {}, env);
 
     (payload.users || []).forEach((u) => {
       usersById.set(Number(u.id), String(u.name || `User ${u.id}`).trim());
@@ -442,18 +604,16 @@ async function fetchTimeOffByStatus(accessToken, statusFilter, maxPages = 10) {
 
 /**
  * Pulls Submitted & Approved Time Off Requests from Hubstaff API explicitly by status
- * so Approved requests are never crowded out by Submitted/older records.
  */
-async function syncTimeOffRequests(accessToken) {
+async function syncTimeOffRequests(accessToken, env) {
   const todayIso = toManilaParts(Date.now()).dateIso;
   const firstOfThisMonthIso = `${todayIso.slice(0, 7)}-01`;
 
   const [submittedRaw, approvedRaw] = await Promise.all([
-    fetchTimeOffByStatus(accessToken, "submitted", 5),
-    fetchTimeOffByStatus(accessToken, "approved", 15)
+    fetchTimeOffByStatus(accessToken, "submitted", 5, env),
+    fetchTimeOffByStatus(accessToken, "approved", 15, env)
   ]);
 
-  // Keep all submitted requests, and keep current-month or upcoming approved requests (matching Tampermonkey logic)
   const submitted = submittedRaw;
   const approved = approvedRaw.filter((req) => {
     const endOrStart = req.endIso || req.startIso;
@@ -485,49 +645,13 @@ async function syncTimeOffRequests(accessToken) {
   return timeOffPayload;
 }
 
-/**
- * Approves, denies, or cancels a Time Off Request directly in Hubstaff (requires hubstaff:write scope + approver role)
- */
-async function updateTimeOffRequestStatus(accessToken, requestId, newStatus) {
-  const cleanId = String(requestId || "").trim();
-  const normalizedStatus = String(newStatus || "").trim().toLowerCase();
-
-  if (!cleanId || !["approved", "denied", "canceled"].includes(normalizedStatus)) {
-    throw new Error("Provide a valid requestId and status ('approved', 'denied', or 'canceled').");
-  }
-
-  const updateRes = await fetchHubstaffJson(
-    accessToken,
-    `/v2/time_off_requests/${encodeURIComponent(cleanId)}`,
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: normalizedStatus })
-    }
-  );
-
-  // Immediately re-sync Time Off requests in Firebase so the dashboard reflects the new state
-  const toPayload = await syncTimeOffRequests(accessToken);
-
-  return {
-    ok: true,
-    requestId: cleanId,
-    status: normalizedStatus,
-    hubstaffResponse: updateRes,
-    timeOff: {
-      submitted: toPayload.requests.length,
-      approved: toPayload.approvedRequests.length
-    }
-  };
-}
-
 async function runFullHubstaffSync(env) {
   const accessToken = await getHubstaffAccessToken(env);
-  const sessionsPayload = await sync7DayWorkSessions(accessToken);
+  const sessionsPayload = await sync7DayWorkSessions(accessToken, env);
 
   let timeOffSummary = { skipped: true };
   try {
-    const toPayload = await syncTimeOffRequests(accessToken);
+    const toPayload = await syncTimeOffRequests(accessToken, env);
     timeOffSummary = {
       submitted: toPayload.requests.length,
       approved: toPayload.approvedRequests.length
@@ -562,21 +686,6 @@ export async function onRequestGet(context) {
 
 export async function onRequestPost(context) {
   try {
-    const body = await context.request.json().catch(() => ({}));
-
-    if (body && body.action === "update_time_off") {
-      const accessToken = await getHubstaffAccessToken(context.env);
-      const res = await updateTimeOffRequestStatus(
-        accessToken,
-        body.requestId,
-        body.status
-      );
-      return new Response(JSON.stringify(res), {
-        status: 200,
-        headers: { "Content-Type": "application/json" }
-      });
-    }
-
     const result = await runFullHubstaffSync(context.env);
     return new Response(JSON.stringify(result), {
       status: 200,

@@ -54,11 +54,11 @@ let cliqPreviewItems = [];
 let isApplyingCliqReports = false;
 let isPullingCliqApi = false;
 
-// Serverless Hubstaff API Sync & Time Off Approval state
+// Serverless Hubstaff API Sync state (5-minute auto-sync interval)
 let isSyncingHubstaffApi = false;
 let hasCheckedAutoHubstaffSync = false;
-let updatingTimeOffIds = new Set();
-const HUBSTAFF_AUTO_SYNC_STALE_MS = 10 * 60 * 1000;
+let hubstaffAutoSyncTimer = null;
+const HUBSTAFF_AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 let timeOffData = null;
 let kitsuneMemberNames = new Set();
@@ -137,10 +137,23 @@ window.autoResizeWsNote = (el) => {
 };
 
 // ============================================================================
-// SERVERLESS HUBSTAFF SYNC & TIME OFF APPROVAL (/api/hubstaff)
+// SERVERLESS HUBSTAFF SYNC (/api/hubstaff) — 5-MINUTE AUTO-SYNC INTERVAL
 // ============================================================================
+function startHubstaffAutoSyncInterval() {
+  if (hubstaffAutoSyncTimer) return;
+  hubstaffAutoSyncTimer = setInterval(() => {
+    if (document.hidden || isUsingManualPaste || isWsActivelyEditing()) return;
+    syncHubstaffFromApi(false);
+  }, HUBSTAFF_AUTO_SYNC_INTERVAL_MS);
+}
+
 async function syncHubstaffFromApi(manualTrigger = true) {
-  if (isSyncingHubstaffApi) return;
+  if (isSyncingHubstaffApi) {
+    if (manualTrigger) {
+      showWsToast("⏳ Sync already in progress — updating shortly...");
+    }
+    return;
+  }
   isSyncingHubstaffApi = true;
 
   const refreshBtn = document.getElementById("hs-refresh-btn");
@@ -189,54 +202,6 @@ async function syncHubstaffFromApi(manualTrigger = true) {
     }
   }
 }
-
-window.handleTimeOffAction = async (requestId, newStatus, memberName = "") => {
-  const cleanId = String(requestId || "").trim();
-  const targetStatus = String(newStatus || "").trim().toLowerCase();
-  if (!cleanId || !["approved", "denied", "canceled"].includes(targetStatus)) return;
-  if (updatingTimeOffIds.has(cleanId)) return;
-
-  const actionLabel =
-    targetStatus === "approved"
-      ? "Approve"
-      : targetStatus === "denied"
-      ? "Deny"
-      : "Cancel";
-  const who = memberName ? ` for ${memberName}` : "";
-  if (!window.confirm(`${actionLabel} this Hubstaff time-off request${who}?`)) {
-    return;
-  }
-
-  updatingTimeOffIds.add(cleanId);
-  renderTimeOffTable();
-  showWsToast(`⏳ Sending ${actionLabel} request to Hubstaff...`);
-
-  try {
-    const resp = await fetch("/api/hubstaff", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "update_time_off",
-        requestId: cleanId,
-        status: targetStatus
-      })
-    });
-
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || `Hubstaff API returned HTTP ${resp.status}`);
-    }
-
-    showWsToast(
-      `✓ Time-off request${who} ${targetStatus} in Hubstaff & synced to dashboard!`
-    );
-  } catch (err) {
-    showWsToast(`⚠️ Could not ${targetStatus} request: ${err.message}`);
-  } finally {
-    updatingTimeOffIds.delete(cleanId);
-    renderTimeOffTable();
-  }
-};
 
 // ============================================================================
 // RUNNING MON–FRI WEEK HOURS CALCULATOR (ANCHORED TO SELECTED SESSION DATE)
@@ -1527,6 +1492,7 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
     if (!hasCheckedAutoHubstaffSync) {
       hasCheckedAutoHubstaffSync = true;
       syncHubstaffFromApi(false);
+      startHubstaffAutoSyncInterval();
     }
   } else {
     allFirebaseRows = Array.isArray(liveData.rows) ? liveData.rows : Object.values(liveData.rows || {});
@@ -1541,13 +1507,14 @@ subscribeCached("kitsuneDashboard", "kitsune_hubstaff_combined_cache", (data) =>
           })
         : "Connected";
       const filterSuffix = liveData.filterName ? ` • ${liveData.filterName}` : "";
-      statusEl.textContent = `✓ Cloud Sync (${syncedTime}${filterSuffix}) • Click 🔄 Sync Hubstaff anytime for latest sessions & time off`;
+      statusEl.textContent = `✓ Cloud Sync (${syncedTime}${filterSuffix}) • Auto-syncs every 5 min`;
 
       if (!hasCheckedAutoHubstaffSync) {
         hasCheckedAutoHubstaffSync = true;
-        if (!syncedMs || Date.now() - syncedMs > HUBSTAFF_AUTO_SYNC_STALE_MS) {
+        if (!syncedMs || Date.now() - syncedMs > HUBSTAFF_AUTO_SYNC_INTERVAL_MS) {
           syncHubstaffFromApi(false);
         }
+        startHubstaffAutoSyncInterval();
       }
 
       if (isWsActivelyEditing()) {
@@ -1691,51 +1658,16 @@ function updateTimeOffBadgeAndRender() {
 
 function getTimeOffStatusBadge(r) {
   const s = String((r && r.status) || "").trim().toLowerCase();
-  const reqId = String((r && r.id) || "").trim();
-  const safeId = reqId.replace(/'/g, "\\'");
-  const safeMember = String((r && r.member) || "").replace(/'/g, "\\'");
-  const isBusy = updatingTimeOffIds.has(reqId);
-
-  if (isBusy) {
-    return `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-amber-300 border border-amber-700/70 animate-pulse">⏳ Updating...</span>`;
-  }
-
   if (s === "approved") {
-    return `
-      <div class="inline-flex items-center justify-center gap-1.5">
-        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700">Approved</span>
-        <button type="button"
-                onclick="window.handleTimeOffAction('${safeId}', 'canceled', '${safeMember}')"
-                title="Cancel / Revoke approved leave in Hubstaff"
-                class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-900 hover:bg-rose-950 text-slate-300 hover:text-rose-200 border border-slate-700 hover:border-rose-700 transition cursor-pointer">
-          Cancel
-        </button>
-      </div>
-    `;
+    return `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-700">Approved</span>`;
   }
   if (s === "denied") {
-    return `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-950 text-rose-300 border border-rose-700">Denied</span>`;
+    return `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-950 text-rose-300 border border-rose-700">Denied</span>`;
   }
   if (s === "canceled") {
-    return `<span class="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300 border border-slate-600">Canceled</span>`;
+    return `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-800 text-slate-300 border border-slate-600">Canceled</span>`;
   }
-
-  return `
-    <div class="inline-flex items-center justify-center gap-1.5">
-      <button type="button"
-              onclick="window.handleTimeOffAction('${safeId}', 'approved', '${safeMember}')"
-              title="Approve in Hubstaff"
-              class="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500/80 shadow-sm transition cursor-pointer">
-        ✓ Approve
-      </button>
-      <button type="button"
-              onclick="window.handleTimeOffAction('${safeId}', 'denied', '${safeMember}')"
-              title="Deny in Hubstaff"
-              class="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-rose-900/90 hover:bg-rose-800 text-rose-100 border border-rose-700 shadow-sm transition cursor-pointer">
-        ✕ Deny
-      </button>
-    </div>
-  `;
+  return `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950 text-amber-300 border border-amber-700">Submitted</span>`;
 }
 
 function renderTimeOffRowHtml(r) {
@@ -3243,6 +3175,11 @@ function renderSelectedDateView() {
         }
       }
 
+      const liveBadgeHtml =
+        r._isPresent && r.isOnline
+          ? `<span title="Currently tracking time in Hubstaff" class="inline-flex items-center px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-600/80">🟢 Live</span>`
+          : "";
+
       const noteIndicatorBadgeHtml = hasNote
         ? `<button type="button"
                    onclick="window.toggleWsAlignAccordion('${safeKey}')"
@@ -3337,6 +3274,7 @@ function renderSelectedDateView() {
                 ${escapeHtml(r.member)}
               </a>
               ${presenceBadgeHtml}
+              ${liveBadgeHtml}
               ${noteIndicatorBadgeHtml}
               ${r._isHidden ? '<span class="text-[9px] px-1.5 py-0.2 rounded bg-slate-800 text-amber-300 border border-amber-700/60 font-mono">HIDDEN</span>' : ""}
             </div>
