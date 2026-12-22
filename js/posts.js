@@ -23,7 +23,20 @@ subscribeCached("kitsuneDashboard/siteData", "kitsune_posts_cache", (siteData) =
     autoToggleEl.checked = sched.enabled === true;
   }
   if (autoStatusEl) {
-    if (sched.enabled === true) {
+    if (sched.lastError) {
+      const errTime = sched.lastErrorAt
+        ? new Date(sched.lastErrorAt).toLocaleString("en-US", {
+            timeZone: "Asia/Manila",
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true
+          })
+        : "";
+      autoStatusEl.textContent = `⚠️ Last auto-post failed${errTime ? ` (${errTime} PH)` : ""}: ${sched.lastError}`;
+      autoStatusEl.className = "text-[11px] font-mono text-rose-400";
+    } else if (sched.enabled === true) {
       const lastInfo = sched.lastPostedDateIso
         ? ` • Last sent: ${sched.lastPostedDay || ""} (${sched.lastPostedDateIso})`
         : " • Armed for next Mon–Fri 5:00 AM";

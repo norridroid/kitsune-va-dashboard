@@ -12,6 +12,14 @@ jobs:
     steps:
       - name: Trigger Kitsune Cliq SOD Endpoint
         run: |
-          curl -fsS -X POST "https://kitsune-va-dashboard.pages.dev/api/cliq" \
+          RESP=$(curl -sS -w "\n%{http_code}" -X POST "https://kitsune-va-dashboard.pages.dev/api/cliq" \
             -H "Content-Type: application/json" \
-            -d '{"source":"github-actions-cron"}'
+            -d '{"source":"github-actions-cron"}')
+          BODY=$(echo "$RESP" | sed '$d')
+          CODE=$(echo "$RESP" | tail -n1)
+          echo "HTTP $CODE"
+          echo "$BODY"
+          if [ "$CODE" -ge 400 ]; then
+            echo "::error::Cliq SOD auto-post failed with HTTP $CODE: $BODY"
+            exit 1
+          fi

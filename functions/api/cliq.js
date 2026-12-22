@@ -266,7 +266,7 @@ function formatCliqBroadcastText(rawText) {
       return line;
     });
 
-  return `{@all} {@available}\n${cleanedLines.join("\n").trim()}`;
+  return `@all @available\n${cleanedLines.join("\n").trim()}`;
 }
 
 async function postMessageToCliqChat(env, cliqDomain, text, { scheduleTime = null, scheduleTimezone = "Asia/Manila" } = {}) {
@@ -845,29 +845,47 @@ export async function onRequestPost(context) {
     const rawTemplate = String(templates[targetDay] || "").trim();
 
     if (!rawTemplate) {
+      const missingErr = `No saved SOD template found for ${targetDay}`;
+      await fetch(`${FB_BASE}/cliqSodSchedule.json`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lastError: missingErr, lastErrorAt: Date.now() })
+      }).catch(() => {});
       return new Response(
-        JSON.stringify({ ok: false, error: `No saved SOD template found for ${targetDay}` }),
+        JSON.stringify({ ok: false, error: missingErr }),
         { status: 404, headers: { "Content-Type": "application/json" } }
       );
     }
 
-    const formatted = formatCliqBroadcastText(rawTemplate);
-    const result = await postMessageToCliqChat(env, cliqDomain, formatted);
+    try {
+      const formatted = formatCliqBroadcastText(rawTemplate);
+      const result = await postMessageToCliqChat(env, cliqDomain, formatted);
 
-    await fetch(`${FB_BASE}/cliqSodSchedule.json`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        lastPostedDateIso: dateIso,
-        lastPostedDay: targetDay,
-        lastPostedAt: Date.now()
-      })
-    });
+      await fetch(`${FB_BASE}/cliqSodSchedule.json`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          lastPostedDateIso: dateIso,
+          lastPostedDay: targetDay,
+          lastPostedAt: Date.now(),
+          lastError: null,
+          lastErrorAt: null
+        })
+      });
 
-    return new Response(
-      JSON.stringify({ ok: true, mode: "cron", dateIso, dayName: targetDay, result }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
+      return new Response(
+        JSON.stringify({ ok: true, mode: "cron", dateIso, dayName: targetDay, result }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    } catch (cronErr) {
+      const errMsg = cronErr.message || String(cronErr);
+      await fetch(`${FB_BASE}/cliqSodSchedule.json`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lastError: errMsg, lastErrorAt: Date.now() })
+      }).catch(() => {});
+      throw cronErr;
+    }
   } catch (err) {
     return new Response(
       JSON.stringify({ ok: false, error: err.message || String(err) }),
