@@ -50,40 +50,92 @@ if (autoToggleEl) {
   });
 }
 
+function getUpcomingManilaSchedulePreview() {
+  const now = new Date();
+  const weekdayMap = {
+    Sunday: 0, Monday: 1, Tuesday: 2, Wednesday: 3, Thursday: 4, Friday: 5, Saturday: 6
+  };
+  const manilaParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(now);
+  const getPart = (t) => (manilaParts.find((p) => p.type === t) || {}).value || "";
+  const todayIso = `${getPart("year")}-${getPart("month")}-${getPart("day")}`;
+  const todayWeekday = now.toLocaleDateString("en-US", { timeZone: "Asia/Manila", weekday: "long" });
+  const currentDow = weekdayMap[todayWeekday] ?? 1;
+  const todayStartMs = Date.parse(`${todayIso}T00:00:00+08:00`);
+  const today5amMs = todayStartMs + 5 * 60 * 60 * 1000;
+
+  const startIdx = DAYS.indexOf(todayWeekday);
+  const orderedDays = startIdx === -1 ? [...DAYS] : [...DAYS.slice(startIdx), ...DAYS.slice(0, startIdx)];
+
+  return orderedDays.map((dayName) => {
+    const targetDow = weekdayMap[dayName];
+    let daysAhead = (targetDow - currentDow + 7) % 7;
+    if (daysAhead === 0 && now.getTime() >= today5amMs) {
+      daysAhead = 7;
+    }
+    const targetMs = todayStartMs + daysAhead * 24 * 60 * 60 * 1000 + 5 * 60 * 60 * 1000;
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Manila",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(new Date(targetMs));
+    const p = (t) => (parts.find((x) => x.type === t) || {}).value || "";
+    return {
+      dayName,
+      dateIso: `${p("year")}-${p("month")}-${p("day")}`
+    };
+  });
+}
+
 if (postCliqNowBtn) {
   postCliqNowBtn.addEventListener("click", async () => {
     const rawText = document.getElementById("sod-textarea").value;
-    if (!rawText.trim()) {
-      alert("Template textarea is empty.");
-      return;
-    }
+    const preview = getUpcomingManilaSchedulePreview();
+    const previewLines = preview.map((s) => `• ${s.dayName}: ${s.dateIso} at 5:00 AM PH`).join("\n");
 
-    if (!confirm(`Post ${selectedDay}'s SOD template to the Kitsune Cliq room right now?`)) {
+    if (!confirm(`Schedule all 5 daily SOD posts in the Kitsune Cliq room?\n\n${previewLines}`)) {
       return;
     }
 
     postCliqNowBtn.disabled = true;
-    postCliqNowBtn.textContent = "⏳ Posting to Cliq...";
+    postCliqNowBtn.textContent = "⏳ Scheduling 5 days...";
 
     try {
-      // Save latest edits to Firebase first so templates stay in sync
-      await updateSiteData("sodTemplates", { [selectedDay]: rawText });
+      // Save latest edits for the active day to Firebase first
+      if (rawText.trim()) {
+        await updateSiteData("sodTemplates", { [selectedDay]: rawText });
+      }
 
       const resp = await fetch("/api/cliq", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          dayName: selectedDay,
-          rawText
+          action: "schedule_week",
+          overrideTemplates: rawText.trim() ? { [selectedDay]: rawText } : {}
         })
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
-      alert(`✓ Posted ${selectedDay}'s SOD template to Kitsune Cliq room!`);
+
+      const lines = (data.scheduled || []).map(
+        (s) => `✓ ${s.dayName}: ${s.dateIso} at 5:00 AM PH`
+      );
+      const skippedLines = (data.skipped || []).map(
+        (s) => `— ${s.dayName}: skipped (${s.reason})`
+      );
+      alert(
+        `Scheduled ${(data.scheduled || []).length} post(s) in Kitsune Cliq!\n\n` +
+        [...lines, ...skippedLines].join("\n")
+      );
     } catch (err) {
-      alert(`⚠️ Error posting to Cliq: ${err.message}`);
+      alert(`⚠️ Error scheduling posts in Cliq: ${err.message}`);
     } finally {
       postCliqNowBtn.disabled = false;
       postCliqNowBtn.textContent = "🚀 Post Day to Cliq";

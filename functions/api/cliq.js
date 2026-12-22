@@ -199,6 +199,60 @@ async function zohoCliqFetch(env, url, options = {}) {
   return resp;
 }
 
+const WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
+const WEEKDAY_TO_DOW = {
+  Sunday: 0,
+  Monday: 1,
+  Tuesday: 2,
+  Wednesday: 3,
+  Thursday: 4,
+  Friday: 5,
+  Saturday: 6
+};
+
+function getManilaNowInfo(nowMs = Date.now()) {
+  const { dateIso, weekdayName } = toManilaDateParts(nowMs);
+  const currentDow = WEEKDAY_TO_DOW[weekdayName] ?? 1;
+  const todayStartMs = manilaStartOfDayMs(dateIso);
+  const today5amMs = todayStartMs + 5 * 60 * 60 * 1000;
+  return { dateIso, weekdayName, currentDow, todayStartMs, today5amMs };
+}
+
+function getFiveWeekdaysFromManilaToday(nowMs = Date.now()) {
+  const { weekdayName } = getManilaNowInfo(nowMs);
+  const startIdx = WEEKDAY_NAMES.indexOf(weekdayName);
+  if (startIdx === -1) return [...WEEKDAY_NAMES];
+  return [
+    ...WEEKDAY_NAMES.slice(startIdx),
+    ...WEEKDAY_NAMES.slice(0, startIdx)
+  ];
+}
+
+function computeNextWeekday5amManila(dayName, nowMs = Date.now()) {
+  const targetDow = WEEKDAY_TO_DOW[dayName];
+  if (targetDow === undefined) {
+    throw new Error(`Invalid weekday name: ${dayName}`);
+  }
+
+  const { currentDow, todayStartMs, today5amMs } = getManilaNowInfo(nowMs);
+  let daysAhead = (targetDow - currentDow + 7) % 7;
+
+  // If today matches the target day and PH time is already at/past 5:00 AM, push to next week
+  if (daysAhead === 0 && nowMs >= today5amMs) {
+    daysAhead = 7;
+  }
+
+  const targetMs = todayStartMs + daysAhead * 24 * 60 * 60 * 1000 + 5 * 60 * 60 * 1000;
+  const { dateIso } = toManilaDateParts(targetMs);
+  const compactDate = dateIso.replace(/-/g, "");
+  return {
+    dayName,
+    dateIso,
+    scheduleTime: `${compactDate}T050000`,
+    scheduleTimezone: "Asia/Manila"
+  };
+}
+
 function formatCliqBroadcastText(rawText) {
   const cleanedLines = String(rawText || "")
     .split(/\r?\n/)
@@ -208,24 +262,31 @@ function formatCliqBroadcastText(rawText) {
       const h2 = line.match(/^\s*##\s+(.*)$/);
       if (h2) return `*${h2[1].trim()}*`;
       const h1 = line.match(/^\s*#\s+(.*)$/);
-      if (h1) return `*${h1[1].trim().toUpperCase()}*`;
+      if (h1) return `# ${h1[1].trim()}`;
       return line;
     });
 
   return `{@all} {@available}\n${cleanedLines.join("\n").trim()}`;
 }
 
-async function postMessageToCliqChat(env, cliqDomain, text) {
-  const url = `${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/message`;
+async function postMessageToCliqChat(env, cliqDomain, text, { scheduleTime = null, scheduleTimezone = "Asia/Manila" } = {}) {
+  const apiVersion = scheduleTime ? "v3" : "v2";
+  const url = `${cliqDomain}/api/${apiVersion}/chats/${TARGET_CHAT_ID}/message`;
+  const payload = {
+    text,
+    sync_message: true
+  };
+  if (scheduleTime) {
+    payload.schedule_time = scheduleTime;
+    payload.schedule_timezone = scheduleTimezone;
+  }
+
   const resp = await zohoCliqFetch(env, url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
     },
-    body: JSON.stringify({
-      text,
-      sync_message: true
-    })
+    body: JSON.stringify(payload)
   });
 
   const raw = await resp.text();
@@ -705,6 +766,48 @@ export async function onRequestPost(context) {
     const cliqDomain = String(env.ZOHO_CLIQ_DOMAIN || "https://cliq.zoho.com")
       .trim()
       .replace(/\/+$/, "");
+
+    if (body && body.action === "schedule_week") {
+      const nowMs = Date.now();
+      const siteResp = await fetch(`${FB_BASE}/sodTemplates.json`);
+      const storedTemplates = (await siteResp.json()) || {};
+      const overrides = body.overrideTemplates && typeof body.overrideTemplates === "object"
+        ? body.overrideTemplates
+        : {};
+      const templates = { ...storedTemplates, ...overrides };
+
+      const orderedDays = getFiveWeekdaysFromManilaToday(nowMs);
+      const scheduled = [];
+      const skipped = [];
+
+      for (const dayName of orderedDays) {
+        const rawTemplate = String(templates[dayName] || "").trim();
+        if (!rawTemplate) {
+          skipped.push({ dayName, reason: "Empty template" });
+          continue;
+        }
+
+        const slot = computeNextWeekday5amManila(dayName, nowMs);
+        const formatted = formatCliqBroadcastText(rawTemplate);
+        const result = await postMessageToCliqChat(env, cliqDomain, formatted, {
+          scheduleTime: slot.scheduleTime,
+          scheduleTimezone: slot.scheduleTimezone
+        });
+
+        scheduled.push({
+          dayName,
+          dateIso: slot.dateIso,
+          scheduleTime: slot.scheduleTime,
+          scheduleTimezone: slot.scheduleTimezone,
+          result
+        });
+      }
+
+      return new Response(
+        JSON.stringify({ ok: true, mode: "schedule_week", scheduled, skipped }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
 
     if (body && typeof body.rawText === "string" && body.rawText.trim()) {
       const formatted = formatCliqBroadcastText(body.rawText);
