@@ -270,16 +270,19 @@ function formatCliqBroadcastText(rawText) {
 }
 
 async function postMessageToCliqChat(env, cliqDomain, text, { scheduleTime = null, scheduleTimezone = "Asia/Manila" } = {}) {
-  const apiVersion = scheduleTime ? "v3" : "v2";
-  const url = `${cliqDomain}/api/${apiVersion}/chats/${TARGET_CHAT_ID}/message`;
-  const payload = {
-    text,
-    sync_message: true
-  };
-  if (scheduleTime) {
-    payload.schedule_time = scheduleTime;
-    payload.schedule_timezone = scheduleTimezone;
-  }
+  const url = scheduleTime
+    ? `${cliqDomain}/api/v3/chats/${TARGET_CHAT_ID}/messages`
+    : `${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/message`;
+  const payload = scheduleTime
+    ? {
+        text,
+        schedule_time: scheduleTime,
+        schedule_timezone: scheduleTimezone
+      }
+    : {
+        text,
+        sync_message: true
+      };
 
   const resp = await zohoCliqFetch(env, url, {
     method: "POST",
