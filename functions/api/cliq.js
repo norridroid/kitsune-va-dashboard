@@ -97,25 +97,35 @@ function resolveRoomMessageText(m) {
   return "[Empty message]";
 }
 
-async function getZohoAccessToken(env) {
+async function clearZohoTokenCache() {
+  cachedMemoryToken = null;
+  cachedMemoryExpiresAt = 0;
+  try {
+    await fetch(`${FB_BASE}/zohoTokenCache.json`, { method: "DELETE" });
+  } catch (_) {}
+}
+
+async function getZohoAccessToken(env, { forceRefresh = false } = {}) {
   const now = Date.now();
   const safetyBufferMs = 10 * 60 * 1000;
 
-  if (cachedMemoryToken && now < cachedMemoryExpiresAt - safetyBufferMs) {
-    return cachedMemoryToken;
-  }
-
-  try {
-    const cacheResp = await fetch(`${FB_BASE}/zohoTokenCache.json`);
-    if (cacheResp.ok) {
-      const cached = await cacheResp.json();
-      if (cached && cached.access_token && now < Number(cached.expiresAt || 0) - safetyBufferMs) {
-        cachedMemoryToken = cached.access_token;
-        cachedMemoryExpiresAt = Number(cached.expiresAt);
-        return cachedMemoryToken;
-      }
+  if (!forceRefresh) {
+    if (cachedMemoryToken && now < cachedMemoryExpiresAt - safetyBufferMs) {
+      return cachedMemoryToken;
     }
-  } catch (_) {}
+
+    try {
+      const cacheResp = await fetch(`${FB_BASE}/zohoTokenCache.json`);
+      if (cacheResp.ok) {
+        const cached = await cacheResp.json();
+        if (cached && cached.access_token && now < Number(cached.expiresAt || 0) - safetyBufferMs) {
+          cachedMemoryToken = cached.access_token;
+          cachedMemoryExpiresAt = Number(cached.expiresAt);
+          return cachedMemoryToken;
+        }
+      }
+    } catch (_) {}
+  }
 
   const clientId = String(env.ZOHO_CLIENT_ID || "").trim();
   const clientSecret = String(env.ZOHO_CLIENT_SECRET || "").trim();
@@ -167,6 +177,28 @@ async function getZohoAccessToken(env) {
   return cachedMemoryToken;
 }
 
+async function zohoCliqFetch(env, url, options = {}) {
+  const doFetch = (token) =>
+    fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: `Zoho-oauthtoken ${token}`
+      }
+    });
+
+  let token = await getZohoAccessToken(env);
+  let resp = await doFetch(token);
+
+  if (resp.status === 401) {
+    await clearZohoTokenCache();
+    token = await getZohoAccessToken(env, { forceRefresh: true });
+    resp = await doFetch(token);
+  }
+
+  return resp;
+}
+
 function formatCliqBroadcastText(rawText) {
   const cleanedLines = String(rawText || "")
     .split(/\r?\n/)
@@ -183,12 +215,11 @@ function formatCliqBroadcastText(rawText) {
   return `{@all} {@available}\n${cleanedLines.join("\n").trim()}`;
 }
 
-async function postMessageToCliqChat(accessToken, cliqDomain, text) {
+async function postMessageToCliqChat(env, cliqDomain, text) {
   const url = `${cliqDomain}/api/v2/chats/${TARGET_CHAT_ID}/message`;
-  const resp = await fetch(url, {
+  const resp = await zohoCliqFetch(env, url, {
     method: "POST",
     headers: {
-      Authorization: `Zoho-oauthtoken ${accessToken}`,
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
@@ -209,7 +240,7 @@ async function postMessageToCliqChat(accessToken, cliqDomain, text) {
  * Steps backward through history until stopBeforeMs is safely passed or maxPages is reached.
  */
 async function paginateChatMessages(
-  accessToken,
+  env,
   cliqDomain,
   chatId,
   { initialBeforeMs = null, maxPages = 25, stopBeforeMs = null, onBatch }
@@ -234,10 +265,9 @@ async function paginateChatMessages(
       url.searchParams.set("totime", String(beforeTimeMs));
     }
 
-    const resp = await fetch(url.toString(), {
+    const resp = await zohoCliqFetch(env, url.toString(), {
       method: "GET",
       headers: {
-        Authorization: `Zoho-oauthtoken ${accessToken}`,
         "Content-Type": "application/json"
       }
     });
@@ -301,14 +331,14 @@ async function paginateChatMessages(
   };
 }
 
-async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, initialBeforeMs = null) {
+async function fetchAllMessagesForDate(env, cliqDomain, targetDateIso, initialBeforeMs = null) {
   const recordsMap = {};
   const targetStartMs = manilaStartOfDayMs(targetDateIso);
   let targetDateRawCount = 0;
   let skippedNorrisCount = 0;
   const samples = [];
 
-  const pageMeta = await paginateChatMessages(accessToken, cliqDomain, TARGET_CHAT_ID, {
+  const pageMeta = await paginateChatMessages(env, cliqDomain, TARGET_CHAT_ID, {
     initialBeforeMs,
     maxPages: 25,
     stopBeforeMs: targetStartMs,
@@ -403,13 +433,12 @@ async function fetchAllMessagesForDate(accessToken, cliqDomain, targetDateIso, i
   return { recordsMap, rawDebug };
 }
 
-async function listRecentDirectChats(accessToken, cliqDomain) {
+async function listRecentDirectChats(env, cliqDomain) {
   const url = new URL(`${cliqDomain}/api/v2/chats`);
   url.searchParams.set("limit", "100");
-  const resp = await fetch(url.toString(), {
+  const resp = await zohoCliqFetch(env, url.toString(), {
     method: "GET",
     headers: {
-      Authorization: `Zoho-oauthtoken ${accessToken}`,
       "Content-Type": "application/json"
     }
   });
@@ -438,7 +467,7 @@ async function listRecentDirectChats(accessToken, cliqDomain) {
 }
 
 async function fetchDirectMessagesForRange(
-  accessToken,
+  env,
   cliqDomain,
   chid,
   vaFullName,
@@ -449,7 +478,7 @@ async function fetchDirectMessagesForRange(
   const byDate = {};
   const fromStartMs = manilaStartOfDayMs(fromIso);
 
-  const pageMeta = await paginateChatMessages(accessToken, cliqDomain, chid, {
+  const pageMeta = await paginateChatMessages(env, cliqDomain, chid, {
     initialBeforeMs,
     maxPages: 25,
     stopBeforeMs: fromStartMs,
@@ -544,10 +573,9 @@ export async function onRequestGet(context) {
     const cliqDomain = String(env.ZOHO_CLIQ_DOMAIN || "https://cliq.zoho.com")
       .trim()
       .replace(/\/+$/, "");
-    const accessToken = await getZohoAccessToken(env);
 
     if (action === "list_dm_chats") {
-      const chats = await listRecentDirectChats(accessToken, cliqDomain);
+      const chats = await listRecentDirectChats(env, cliqDomain);
       return new Response(
         JSON.stringify({ ok: true, chats }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -573,7 +601,7 @@ export async function onRequestGet(context) {
       }
 
       const dmResult = await fetchDirectMessagesForRange(
-        accessToken,
+        env,
         cliqDomain,
         chid,
         vaName,
@@ -608,7 +636,7 @@ export async function onRequestGet(context) {
     const beforeMs = beforeMsParam ? Number(beforeMsParam) : null;
 
     const { recordsMap, rawDebug } = await fetchAllMessagesForDate(
-      accessToken,
+      env,
       cliqDomain,
       targetDateIso,
       beforeMs
@@ -677,11 +705,10 @@ export async function onRequestPost(context) {
     const cliqDomain = String(env.ZOHO_CLIQ_DOMAIN || "https://cliq.zoho.com")
       .trim()
       .replace(/\/+$/, "");
-    const accessToken = await getZohoAccessToken(env);
 
     if (body && typeof body.rawText === "string" && body.rawText.trim()) {
       const formatted = formatCliqBroadcastText(body.rawText);
-      const result = await postMessageToCliqChat(accessToken, cliqDomain, formatted);
+      const result = await postMessageToCliqChat(env, cliqDomain, formatted);
       return new Response(
         JSON.stringify({ ok: true, mode: "direct", dayName: body.dayName || "", result }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -719,7 +746,7 @@ export async function onRequestPost(context) {
     }
 
     const formatted = formatCliqBroadcastText(rawTemplate);
-    const result = await postMessageToCliqChat(accessToken, cliqDomain, formatted);
+    const result = await postMessageToCliqChat(env, cliqDomain, formatted);
 
     await fetch(`${FB_BASE}/cliqSodSchedule.json`, {
       method: "PATCH",
