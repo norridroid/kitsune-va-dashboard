@@ -266,7 +266,7 @@ function formatCliqBroadcastText(rawText) {
       return line;
     });
 
-  return `@all @available\n${cleanedLines.join("\n").trim()}`;
+  return `{@all} {@available}\n${cleanedLines.join("\n").trim()}`;
 }
 
 async function postMessageToCliqChat(env, cliqDomain, text, { scheduleTime = null, scheduleTimezone = "Asia/Manila" } = {}) {

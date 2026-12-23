@@ -1,0 +1,7 @@
+name = "kitsune-cliq-sod-cron"
+main = "index.js"
+compatibility_date = "2025-01-01"
+
+[triggers]
+# 21:00 UTC Sun-Thu = 05:00 AM Asia/Manila Mon-Fri
+crons = ["0 21 * * 0-4"]
